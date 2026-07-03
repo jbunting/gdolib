@@ -22,6 +22,10 @@ static const char *TAG = "test_main";
 
 static void gdo_event_handler(const gdo_status_t* status, gdo_cb_event_t event, void *arg)
 {
+    // The handle is passed through as the user_arg to gdo_start() so the
+    // callback can re-enter the API for this instance.
+    gdo_handle_t gdo = (gdo_handle_t)arg;
+
     switch (event) {
     case GDO_CB_EVENT_SYNCED:
         ESP_LOGI(TAG, "Synced: %s, protocol: %s", status->synced ? "true" : "false", gdo_protocol_type_to_string(status->protocol));
@@ -30,11 +34,11 @@ static void gdo_event_handler(const gdo_status_t* status, gdo_cb_event_t event, 
         }
 
         if (!status->synced) {
-            if (gdo_set_rolling_code(status->rolling_code + 100) != ESP_OK) {
+            if (gdo_set_rolling_code(gdo, status->rolling_code + 100) != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to set rolling code");
             } else {
                 ESP_LOGI(TAG, "Rolling code set to %" PRIu32 ", retryng sync", status->rolling_code);
-                gdo_sync();
+                gdo_sync(gdo);
             }
         }
         break;
@@ -86,16 +90,51 @@ static void gdo_event_handler(const gdo_status_t* status, gdo_cb_event_t event, 
 
 void app_main(void)
 {
-    gdo_config_t gdo_conf = {
-        .invert_uart = true,
-        .obst_from_status = true,
-        .uart_num = UART_NUM_1,
-        .uart_tx_pin = 1,
-        .uart_rx_pin = 2,
-        .obst_in_pin = 5,
+    // One config per garage door opener. Each instance owns a distinct UART
+    // port (and its own TX/RX/obstruction pins); they run concurrently.
+    static const gdo_config_t gdo_confs[] = {
+        {
+            .invert_uart = true,
+            .obst_from_status = true,
+            .uart_num = UART_NUM_1,
+            .uart_tx_pin = 1,
+            .uart_rx_pin = 2,
+            .obst_in_pin = 5,
+        },
+        {
+            .invert_uart = true,
+            .obst_from_status = true,
+            .uart_num = UART_NUM_2,
+            .uart_tx_pin = 6,
+            .uart_rx_pin = 7,
+            .obst_in_pin = 8,
+        },
+        {
+            .invert_uart = true,
+            .obst_from_status = true,
+            .uart_num = UART_NUM_0,
+            .uart_tx_pin = 9,
+            .uart_rx_pin = 10,
+            .obst_in_pin = 11,
+        },
     };
 
-    gdo_init(&gdo_conf);
-    gdo_start(gdo_event_handler, NULL);
-    ESP_LOGI(TAG, "GDO started!");
+    for (size_t i = 0; i < sizeof(gdo_confs) / sizeof(gdo_confs[0]); i++) {
+        gdo_handle_t gdo = NULL;
+        esp_err_t err = gdo_init(&gdo_confs[i], &gdo);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "gdo_init failed for UART %d: %s", gdo_confs[i].uart_num, esp_err_to_name(err));
+            continue;
+        }
+
+        // Pass the handle as the user_arg so the callback can act on this instance.
+        err = gdo_start(gdo, gdo_event_handler, gdo);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "gdo_start failed for UART %d: %s", gdo_confs[i].uart_num, esp_err_to_name(err));
+            gdo_deinit(gdo);
+            continue;
+        }
+
+        ESP_LOGI(TAG, "GDO on UART %d started!", gdo_confs[i].uart_num);
+    }
 }

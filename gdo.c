@@ -18,6 +18,8 @@
 #include "secplus.h"
 #include "gdo_priv.h"
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #define __STDC_FORMAT_MACROS 1
 #include <inttypes.h>
@@ -33,79 +35,37 @@ static void door_position_sync_timer_cb(void* arg);
 static void scheduled_cmd_timer_cb(void* arg);
 static void scheduled_event_timer_cb(void* arg);
 static void obst_timer_cb(void* arg);
-static void get_paired_devices(gdo_paired_device_type_t type);
-static void update_light_state(gdo_light_state_t light_state);
-static void update_lock_state(gdo_lock_state_t lock_state);
-static void update_learn_state(gdo_learn_state_t learn_state);
-static void handle_light_action(gdo_light_action_t light_action);
-static void update_obstruction_state(gdo_obstruction_state_t obs_state);
-static void update_motion_state(gdo_motion_state_t motion_state);
-static void update_motor_state(gdo_motor_state_t motor_state);
-static void update_button_state(gdo_button_state_t button_state);
-static void update_openings(uint8_t nibble, uint16_t openings);
-static void update_ttc(uint16_t ttc_seconds);
-static void update_paired_devices(gdo_paired_device_type_t type, uint8_t count);
-static void update_battery_state(gdo_battery_state_t battery_state);
-static void update_door_state(const gdo_door_state_t door_state);
-static void decode_packet(uint8_t *packet);
-static esp_err_t get_status();
-static esp_err_t get_openings();
-static esp_err_t send_door_action(gdo_door_action_t action);
-static esp_err_t transmit_packet(uint8_t *packet);
-static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2);
-static esp_err_t queue_v1_command(gdo_v1_command_t command);
-static esp_err_t schedule_command(gdo_sched_cmd_args_t *cmd_args, uint32_t time_us);
-static esp_err_t schedule_event(gdo_event_type_t event, uint32_t time_us);
-static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd);
-static esp_err_t queue_event(gdo_event_t event);
+static void get_paired_devices(gdo_ctx_t *ctx, gdo_paired_device_type_t type);
+static void update_light_state(gdo_ctx_t *ctx, gdo_light_state_t light_state);
+static void update_lock_state(gdo_ctx_t *ctx, gdo_lock_state_t lock_state);
+static void update_learn_state(gdo_ctx_t *ctx, gdo_learn_state_t learn_state);
+static void handle_light_action(gdo_ctx_t *ctx, gdo_light_action_t light_action);
+static void update_obstruction_state(gdo_ctx_t *ctx, gdo_obstruction_state_t obs_state);
+static void update_motion_state(gdo_ctx_t *ctx, gdo_motion_state_t motion_state);
+static void update_motor_state(gdo_ctx_t *ctx, gdo_motor_state_t motor_state);
+static void update_button_state(gdo_ctx_t *ctx, gdo_button_state_t button_state);
+static void update_openings(gdo_ctx_t *ctx, uint8_t nibble, uint16_t openings);
+static void update_ttc(gdo_ctx_t *ctx, uint16_t ttc_seconds);
+static void update_paired_devices(gdo_ctx_t *ctx, gdo_paired_device_type_t type, uint8_t count);
+static void update_battery_state(gdo_ctx_t *ctx, gdo_battery_state_t battery_state);
+static void update_door_state(gdo_ctx_t *ctx, const gdo_door_state_t door_state);
+static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet);
+static esp_err_t get_status(gdo_ctx_t *ctx);
+static esp_err_t get_openings(gdo_ctx_t *ctx);
+static esp_err_t send_door_action(gdo_ctx_t *ctx, gdo_door_action_t action);
+static esp_err_t transmit_packet(gdo_ctx_t *ctx, uint8_t *packet);
+static esp_err_t queue_command(gdo_ctx_t *ctx, gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2);
+static esp_err_t queue_v1_command(gdo_ctx_t *ctx, gdo_v1_command_t command);
+static esp_err_t schedule_command(gdo_ctx_t *ctx, gdo_sched_cmd_args_t *cmd_args, uint32_t time_us);
+static esp_err_t schedule_event(gdo_ctx_t *ctx, gdo_event_type_t event, uint32_t time_us);
+static esp_err_t gdo_v1_toggle_cmd(gdo_ctx_t *ctx, gdo_v1_command_t cmd);
+static esp_err_t queue_event(gdo_ctx_t *ctx, gdo_event_t event);
 
 
 /******************************** GLOBAL VARIABLES ************************************/
 
-static gdo_event_callback_t g_event_callback;
-
-static gdo_status_t g_status = {
-    .protocol = 0,
-    .door = GDO_DOOR_STATE_UNKNOWN,
-    .light = GDO_LIGHT_STATE_MAX,
-    .lock = GDO_LOCK_STATE_MAX,
-    .motion = GDO_MOTION_STATE_MAX,
-    .obstruction = GDO_OBSTRUCTION_STATE_MAX,
-    .motor = GDO_MOTOR_STATE_MAX,
-    .button = GDO_BUTTON_STATE_MAX,
-    .battery = GDO_BATT_STATE_UNKNOWN,
-    .learn = GDO_LEARN_STATE_MAX,
-    .paired_devices = {GDO_PAIRED_DEVICE_COUNT_UNKNOWN,
-                       GDO_PAIRED_DEVICE_COUNT_UNKNOWN,
-                       GDO_PAIRED_DEVICE_COUNT_UNKNOWN,
-                       GDO_PAIRED_DEVICE_COUNT_UNKNOWN,
-                       GDO_PAIRED_DEVICE_COUNT_UNKNOWN},
-    .synced = false,
-    .openings = 0,
-    .ttc_seconds = 0,
-    .open_ms = 0,
-    .close_ms = 0,
-    .door_position = -1,
-    .door_target = -1,
-    .client_id = 0x2908,
-    .rolling_code = 0,
-    .toggle_only = false,
-    .last_move_direction = GDO_DOOR_STATE_UNKNOWN,
-};
-
-static bool g_protocol_forced;
-static gdo_config_t g_config;
-static uint32_t g_door_start_moving_ms;
-static TaskHandle_t gdo_main_task_handle;
-static TaskHandle_t gdo_sync_task_handle;
-static QueueHandle_t gdo_tx_queue;
-static QueueHandle_t gdo_event_queue;
-static esp_timer_handle_t motion_detect_timer;
-static esp_timer_handle_t door_position_sync_timer;
-static esp_timer_handle_t obst_timer;
-static void *g_user_cb_arg;
-static uint32_t g_tx_delay_ms = 50;
-static portMUX_TYPE gdo_spinlock = portMUX_INITIALIZER_UNLOCKED;
+/* Per-connection state now lives in gdo_ctx_t (see gdo_priv.h);
+ * a pointer to it is threaded through every function as `ctx`. */
 
 // Empirical offset added to the move-to-target STOP delay to compensate for the
 // difference between OPEN and STOP command latencies. Default 0; tune on the
@@ -131,74 +91,106 @@ static const uint32_t MOVE_TO_TARGET_TOGGLE_DANCE_MS = 1000;
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the config is invalid, ESP_ERR_NO_MEM if memory allocation fails,
  * ESP_ERR_INVALID_STATE if the driver is already initialized.
 */
-esp_err_t gdo_init(const gdo_config_t *config) {
+esp_err_t gdo_init(const gdo_config_t *config, gdo_handle_t *handle) {
     esp_err_t err = ESP_OK;
 
-    if (!config || config->uart_num >= UART_NUM_MAX ||
+    if (!config || !handle || config->uart_num >= UART_NUM_MAX ||
         config->uart_tx_pin >= GPIO_NUM_MAX || config->uart_rx_pin >= GPIO_NUM_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (gdo_tx_queue) { // using this as a proxy for the driver being initialized
-        return ESP_ERR_INVALID_STATE;
+    gdo_ctx_t *ctx = (gdo_ctx_t*)calloc(1, sizeof(gdo_ctx_t));
+    if (!ctx) {
+        return ESP_ERR_NO_MEM;
     }
 
-    g_config = *config;
+    ctx->config = *config;
+    ctx->tx_delay_ms = 50;
+    portMUX_INITIALIZE(&ctx->spinlock);
+    snprintf(ctx->tag, sizeof(ctx->tag), "gdolib-%d", (int)config->uart_num);
+
+    ctx->status = (gdo_status_t){
+        .protocol = 0,
+        .door = GDO_DOOR_STATE_UNKNOWN,
+        .light = GDO_LIGHT_STATE_MAX,
+        .lock = GDO_LOCK_STATE_MAX,
+        .motion = GDO_MOTION_STATE_MAX,
+        .obstruction = GDO_OBSTRUCTION_STATE_MAX,
+        .motor = GDO_MOTOR_STATE_MAX,
+        .button = GDO_BUTTON_STATE_MAX,
+        .battery = GDO_BATT_STATE_UNKNOWN,
+        .learn = GDO_LEARN_STATE_MAX,
+        .paired_devices = {GDO_PAIRED_DEVICE_COUNT_UNKNOWN,
+                           GDO_PAIRED_DEVICE_COUNT_UNKNOWN,
+                           GDO_PAIRED_DEVICE_COUNT_UNKNOWN,
+                           GDO_PAIRED_DEVICE_COUNT_UNKNOWN,
+                           GDO_PAIRED_DEVICE_COUNT_UNKNOWN},
+        .synced = false,
+        .openings = 0,
+        .ttc_seconds = 0,
+        .open_ms = 0,
+        .close_ms = 0,
+        .door_position = -1,
+        .door_target = -1,
+        .client_id = 0x2908,
+        .rolling_code = 0,
+        .toggle_only = false,
+        .last_move_direction = GDO_DOOR_STATE_UNKNOWN,
+    };
 
     esp_timer_create_args_t timer_args = {
         .callback = motion_detect_timer_cb,
-        .arg = NULL,
+        .arg = ctx,
         .dispatch_method = ESP_TIMER_TASK,
         .name = "motion_detect_timer"
     };
-    err = esp_timer_create(&timer_args, &motion_detect_timer);
+    err = esp_timer_create(&timer_args, &ctx->motion_detect_timer);
     if (err != ESP_OK) {
-        return err;
+        goto fail;
     }
 
     timer_args.callback = door_position_sync_timer_cb;
-    timer_args.arg = NULL;
+    timer_args.arg = ctx;
     timer_args.dispatch_method = ESP_TIMER_TASK;
     timer_args.name = "door_position_sync_timer";
-    err = esp_timer_create(&timer_args, &door_position_sync_timer);
+    err = esp_timer_create(&timer_args, &ctx->door_position_sync_timer);
     if (err != ESP_OK) {
-        return err;
+        goto fail;
     }
 
-    if (g_config.obst_in_pin >= 0 && !g_config.obst_from_status) {
+    if (ctx->config.obst_in_pin >= 0 && !ctx->config.obst_from_status) {
         gpio_config_t io_conf = {0};
         io_conf.intr_type = GPIO_INTR_NEGEDGE;
         io_conf.mode = GPIO_MODE_INPUT;
-        io_conf.pin_bit_mask = (1ULL<<g_config.obst_in_pin);
+        io_conf.pin_bit_mask = (1ULL<<ctx->config.obst_in_pin);
         io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
         io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
-        gdo_obstruction_stats_t *obst_stats = (gdo_obstruction_stats_t*)calloc(1, sizeof(gdo_obstruction_stats_t));
-        if (!obst_stats) {
-            return ESP_ERR_NO_MEM;
-        }
 
+        // The ISR service is process-global; installing it more than once (one
+        // per instance) is expected, so tolerate ESP_ERR_INVALID_STATE.
         err = gpio_install_isr_service(0);
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            return err;
+            goto fail;
         }
 
-        err = gpio_isr_handler_add(g_config.obst_in_pin, obst_isr_handler, (void*)obst_stats);
+        // Per-pin handler; obstruction pulse counts accumulate in ctx->obst_stats.
+        err = gpio_isr_handler_add(ctx->config.obst_in_pin, obst_isr_handler, (void*)ctx);
         if (err != ESP_OK) {
-            return err;
+            goto fail;
         }
 
         err = gpio_config(&io_conf);
         if (err != ESP_OK) {
-            return err;
+            goto fail;
         }
 
         timer_args.callback = obst_timer_cb;
-        timer_args.arg = (void*)obst_stats;
+        timer_args.arg = (void*)ctx;
         timer_args.dispatch_method = ESP_TIMER_TASK;
         timer_args.name = "obst_timer";
-        err = esp_timer_create(&timer_args, &obst_timer);
+        err = esp_timer_create(&timer_args, &ctx->obst_timer);
         if (err != ESP_OK) {
-            return err;
+            goto fail;
         }
     }
 
@@ -212,113 +204,117 @@ esp_err_t gdo_init(const gdo_config_t *config) {
         .source_clk = UART_SCLK_DEFAULT,
     };
 
-    err = uart_param_config(g_config.uart_num, &uart_config);
+    err = uart_param_config(ctx->config.uart_num, &uart_config);
     if (err != ESP_OK) {
-        return err;
+        goto fail;
     }
 
-    if (g_config.invert_uart) {
-        err = uart_set_line_inverse(g_config.uart_num, UART_SIGNAL_RXD_INV | UART_SIGNAL_TXD_INV);
+    if (ctx->config.invert_uart) {
+        err = uart_set_line_inverse(ctx->config.uart_num, UART_SIGNAL_RXD_INV | UART_SIGNAL_TXD_INV);
         if (err != ESP_OK) {
-            return err;
+            goto fail;
         }
     }
 
-    err = uart_set_pin(g_config.uart_num, g_config.uart_tx_pin, g_config.uart_rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    err = uart_set_pin(ctx->config.uart_num, ctx->config.uart_tx_pin, ctx->config.uart_rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (err != ESP_OK) {
-        return err;
+        goto fail;
     }
 
-    gdo_tx_queue = xQueueCreate(16, sizeof(gdo_tx_message_t));
-    if (!gdo_tx_queue) {
-        return ESP_ERR_NO_MEM;
+    ctx->tx_queue = xQueueCreate(16, sizeof(gdo_tx_message_t));
+    if (!ctx->tx_queue) {
+        err = ESP_ERR_NO_MEM;
+        goto fail;
     }
 
-    ESP_LOGI(TAG, "GDO initilized");
+    *handle = ctx;
+    ESP_LOGI(ctx->tag, "GDO initialized");
     return ESP_OK;
+
+fail:
+    if (ctx->motion_detect_timer) {
+        esp_timer_delete(ctx->motion_detect_timer);
+    }
+    if (ctx->door_position_sync_timer) {
+        esp_timer_delete(ctx->door_position_sync_timer);
+    }
+    if (ctx->obst_timer) {
+        esp_timer_delete(ctx->obst_timer);
+    }
+    if (ctx->config.obst_in_pin >= 0 && !ctx->config.obst_from_status) {
+        gpio_isr_handler_remove(ctx->config.obst_in_pin);
+    }
+    free(ctx);
+    return err;
 }
 
 /**
  * @brief Stops and deletes the GDO driver and resets all state values to defaults.
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the driver is not initialized.
 */
-esp_err_t gdo_deinit(void) {
+esp_err_t gdo_deinit(gdo_handle_t handle) {
     esp_err_t err = ESP_OK;
-    if (!gdo_tx_queue) { // using this as a proxy for the driver being initialized
+    gdo_ctx_t *ctx = handle;
+    if (!ctx) { // handle is the proxy for the driver being initialized
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (gdo_main_task_handle) {
-        vTaskDelete(gdo_main_task_handle);
-        gdo_main_task_handle = NULL;
+    if (ctx->main_task_handle) {
+        vTaskDelete(ctx->main_task_handle);
+        ctx->main_task_handle = NULL;
     }
 
-    if (gdo_sync_task_handle) {
-        vTaskDelete(gdo_sync_task_handle);
-        gdo_sync_task_handle = NULL;
+    if (ctx->sync_task_handle) {
+        vTaskDelete(ctx->sync_task_handle);
+        ctx->sync_task_handle = NULL;
     }
 
-    if (gdo_tx_queue) {
-        vQueueDelete(gdo_tx_queue);
-        gdo_tx_queue = NULL;
+    if (ctx->tx_queue) {
+        vQueueDelete(ctx->tx_queue);
+        ctx->tx_queue = NULL;
     }
 
-    if (gdo_event_queue) {
-        vQueueDelete(gdo_event_queue);
-        gdo_event_queue = NULL;
+    if (ctx->event_queue) {
+        vQueueDelete(ctx->event_queue);
+        ctx->event_queue = NULL;
     }
 
-    if (motion_detect_timer) {
-        esp_timer_delete(motion_detect_timer);
-        motion_detect_timer = NULL;
+    if (ctx->motion_detect_timer) {
+        esp_timer_stop(ctx->motion_detect_timer);
+        esp_timer_delete(ctx->motion_detect_timer);
+        ctx->motion_detect_timer = NULL;
     }
 
-    if (door_position_sync_timer) {
-        esp_timer_delete(door_position_sync_timer);
-        door_position_sync_timer = NULL;
+    if (ctx->door_position_sync_timer) {
+        esp_timer_stop(ctx->door_position_sync_timer);
+        esp_timer_delete(ctx->door_position_sync_timer);
+        ctx->door_position_sync_timer = NULL;
     }
 
-    if (obst_timer) {
-        esp_timer_delete(obst_timer);
-        obst_timer = NULL;
+    if (ctx->obst_timer) {
+        esp_timer_stop(ctx->obst_timer);
+        esp_timer_delete(ctx->obst_timer);
+        ctx->obst_timer = NULL;
     }
 
-    g_protocol_forced = false;
-    g_status.synced = false;
-    g_status.protocol = 0;
-    g_status.door = GDO_DOOR_STATE_UNKNOWN;
-    g_status.light = GDO_LIGHT_STATE_MAX;
-    g_status.lock = GDO_LOCK_STATE_MAX;
-    g_status.motion = GDO_MOTION_STATE_MAX;
-    g_status.motor = GDO_MOTOR_STATE_MAX;
-    g_status.button = GDO_BUTTON_STATE_MAX;
-    g_status.battery = GDO_BATT_STATE_UNKNOWN;
-    g_status.learn = GDO_LEARN_STATE_MAX;
-    g_status.paired_devices.total_remotes = GDO_PAIRED_DEVICE_COUNT_UNKNOWN;
-    g_status.paired_devices.total_keypads = GDO_PAIRED_DEVICE_COUNT_UNKNOWN;
-    g_status.paired_devices.total_wall_controls = GDO_PAIRED_DEVICE_COUNT_UNKNOWN;
-    g_status.paired_devices.total_accessories = GDO_PAIRED_DEVICE_COUNT_UNKNOWN;
-    g_status.paired_devices.total_all = GDO_PAIRED_DEVICE_COUNT_UNKNOWN;
-    g_status.openings = 0;
-    g_status.ttc_seconds = 0;
-    g_status.open_ms = 0;
-    g_status.close_ms = 0;
-    g_status.door_position = -1;
-    g_status.door_target = -1;
+    if (ctx->config.obst_in_pin >= 0 && !ctx->config.obst_from_status) {
+        gpio_isr_handler_remove(ctx->config.obst_in_pin);
+    }
 
-    err = gpio_reset_pin(g_config.uart_tx_pin);
+    err = gpio_reset_pin(ctx->config.uart_tx_pin);
     if (err != ESP_OK) {
         goto done;
     }
 
-    err = gpio_reset_pin(g_config.uart_rx_pin);
+    err = gpio_reset_pin(ctx->config.uart_rx_pin);
     if (err != ESP_OK) {
         goto done;
     }
 
-    err = uart_driver_delete(g_config.uart_num);
+    err = uart_driver_delete(ctx->config.uart_num);
 
 done:
+    free(ctx);
     return err;
 }
 
@@ -328,30 +324,31 @@ done:
  * @param user_arg optional user argument to be passed to the callback.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if task creation fails, ESP_ERR_INVALID_STATE if the driver is not initialized.
 */
-esp_err_t gdo_start(gdo_event_callback_t event_callback, void *user_arg) {
-    if (!gdo_tx_queue) { // using this as a proxy for the driver being initialized
+esp_err_t gdo_start(gdo_handle_t gdo, gdo_event_callback_t event_callback, void *user_arg) {
+    gdo_ctx_t *ctx = gdo;
+    if (!ctx->tx_queue) { // using this as a proxy for the driver being initialized
         return ESP_ERR_INVALID_STATE;
     }
-    g_user_cb_arg = user_arg;
+    ctx->user_cb_arg = user_arg;
 
-    esp_err_t err = uart_driver_install(g_config.uart_num, RX_BUFFER_SIZE, 0, 32, &gdo_event_queue, 0);
+    esp_err_t err = uart_driver_install(ctx->config.uart_num, RX_BUFFER_SIZE, 0, 32, &ctx->event_queue, 0);
     if (err != ESP_OK) {
         return err;
     }
 
-    uart_flush(g_config.uart_num);
+    uart_flush(ctx->config.uart_num);
 
-    if (xTaskCreate(gdo_main_task, "gdo_main_task", 4096, NULL, 15, &gdo_main_task_handle) != pdPASS) {
+    if (xTaskCreate(gdo_main_task, "gdo_main_task", 4096, ctx, 15, &ctx->main_task_handle) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
-    err = gdo_sync();
+    err = gdo_sync(ctx);
     if (err != ESP_OK) {
         return err;
     }
 
-    g_event_callback = event_callback;
-    ESP_LOGI(TAG, "GDO Started");
+    ctx->event_callback = event_callback;
+    ESP_LOGI(ctx->tag, "GDO Started");
     return err;
 }
 
@@ -361,13 +358,14 @@ esp_err_t gdo_start(gdo_event_callback_t event_callback, void *user_arg) {
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if status is NULL.
  * @note This function is performed in a critical section and should be called with caution.
 */
-esp_err_t gdo_get_status(gdo_status_t *status) {
+esp_err_t gdo_get_status(gdo_handle_t gdo, gdo_status_t *status) {
+    gdo_ctx_t *ctx = gdo;
     if (!status) {
         return ESP_ERR_INVALID_ARG;
     }
-    portENTER_CRITICAL(&gdo_spinlock);
-    *status = g_status;
-    portEXIT_CRITICAL(&gdo_spinlock);
+    portENTER_CRITICAL(&ctx->spinlock);
+    *status = ctx->status;
+    portEXIT_CRITICAL(&ctx->spinlock);
     return ESP_OK;
 }
 
@@ -376,13 +374,14 @@ esp_err_t gdo_get_status(gdo_status_t *status) {
  * @return ESP_OK on success, ESP_ERR_NO_MEM if task creation fails, ESP_ERR_NOT_FINISHED if the task is already running,
  * ESP_ERR_INVALID_STATE if the driver is not started or already synced.
 */
-esp_err_t gdo_sync(void) {
-    if (!gdo_main_task_handle || g_status.synced) { // using this as a proxy for the driver being started
+esp_err_t gdo_sync(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    if (!ctx->main_task_handle || ctx->status.synced) { // using this as a proxy for the driver being started
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (!gdo_sync_task_handle) {
-        if (xTaskCreate(gdo_sync_task, "gdo_task", 4096, NULL, 15, &gdo_sync_task_handle) != pdPASS) {
+    if (!ctx->sync_task_handle) {
+        if (xTaskCreate(gdo_sync_task, "gdo_task", 4096, ctx, 15, &ctx->sync_task_handle) != pdPASS) {
             return ESP_ERR_NO_MEM;
         }
     } else {
@@ -395,64 +394,67 @@ esp_err_t gdo_sync(void) {
  * @brief Opens the door.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_door_open(void) {
-    g_status.door_target = 0;
+esp_err_t gdo_door_open(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    ctx->status.door_target = 0;
 
-    if (g_status.door == GDO_DOOR_STATE_OPENING || g_status.door == GDO_DOOR_STATE_OPEN) {
+    if (ctx->status.door == GDO_DOOR_STATE_OPENING || ctx->status.door == GDO_DOOR_STATE_OPEN) {
         return ESP_OK;
     }
 
-    if (g_status.toggle_only) {
+    if (ctx->status.toggle_only) {
         // If the door is stopped and the last move was opening, then the toggle command will make the door close.
         // So we need to send a toggle command to stop, then toggle again to open.
-        if (g_status.door == GDO_DOOR_STATE_STOPPED && g_status.last_move_direction == GDO_DOOR_STATE_OPENING) {
+        if (ctx->status.door == GDO_DOOR_STATE_STOPPED && ctx->status.last_move_direction == GDO_DOOR_STATE_OPENING) {
             gdo_sched_cmd_args_t args = {
                 .cmd = (uint32_t)GDO_DOOR_ACTION_TOGGLE,
                 .door_cmd = true,
             };
 
-            esp_err_t err = schedule_command(&args, 500 * 1000);
+            esp_err_t err = schedule_command(ctx, &args, 500 * 1000);
             if (err != ESP_OK) {
                 return err;
             }
 
-            err = schedule_command(&args, 1000 * 1000);
+            err = schedule_command(ctx, &args, 1000 * 1000);
             if (err != ESP_OK) {
                 return err;
             }
         }
 
-        return gdo_door_toggle();
+        return gdo_door_toggle(ctx);
     }
 
-    return send_door_action(GDO_DOOR_ACTION_OPEN);
+    return send_door_action(ctx, GDO_DOOR_ACTION_OPEN);
 }
 
 /**
  * @brief Closes the door.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_door_close(void) {
-    g_status.door_target = 10000;
+esp_err_t gdo_door_close(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    ctx->status.door_target = 10000;
 
-    if (g_status.door == GDO_DOOR_STATE_CLOSING || g_status.door == GDO_DOOR_STATE_CLOSED) {
+    if (ctx->status.door == GDO_DOOR_STATE_CLOSING || ctx->status.door == GDO_DOOR_STATE_CLOSED) {
         return ESP_OK;
     }
 
-    if (g_status.toggle_only) {
-        return gdo_door_toggle();
+    if (ctx->status.toggle_only) {
+        return gdo_door_toggle(ctx);
     }
 
-    return send_door_action(GDO_DOOR_ACTION_CLOSE);
+    return send_door_action(ctx, GDO_DOOR_ACTION_CLOSE);
 }
 
 /**
  * @brief Stops the door.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_door_stop(void) {
-    if (g_status.door == GDO_DOOR_STATE_OPENING || g_status.door == GDO_DOOR_STATE_CLOSING) {
-        return send_door_action(GDO_DOOR_ACTION_STOP);
+esp_err_t gdo_door_stop(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    if (ctx->status.door == GDO_DOOR_STATE_OPENING || ctx->status.door == GDO_DOOR_STATE_CLOSING) {
+        return send_door_action(ctx, GDO_DOOR_ACTION_STOP);
     }
 
     return ESP_OK;
@@ -462,12 +464,13 @@ esp_err_t gdo_door_stop(void) {
  * @brief Toggles the door.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_door_toggle(void) {
-    if (g_status.door == GDO_DOOR_STATE_OPENING || g_status.door == GDO_DOOR_STATE_CLOSING) {
-        return gdo_door_stop();
+esp_err_t gdo_door_toggle(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    if (ctx->status.door == GDO_DOOR_STATE_OPENING || ctx->status.door == GDO_DOOR_STATE_CLOSING) {
+        return gdo_door_stop(ctx);
     }
 
-    return send_door_action(GDO_DOOR_ACTION_TOGGLE);
+    return send_door_action(ctx, GDO_DOOR_ACTION_TOGGLE);
 }
 
 /**
@@ -476,7 +479,8 @@ esp_err_t gdo_door_toggle(void) {
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the target is out of range, ESP_ERR_NO_MEM if the queue
  * is full, ESP_ERR_INVALID_STATE if the door position or durations are unknown or the door is moving.
 */
-esp_err_t gdo_door_move_to_target(uint32_t target) {
+esp_err_t gdo_door_move_to_target(gdo_handle_t gdo, uint32_t target) {
+    gdo_ctx_t *ctx = gdo;
     esp_err_t err = ESP_OK;
 
     if (target > 10000) {
@@ -484,28 +488,28 @@ esp_err_t gdo_door_move_to_target(uint32_t target) {
     }
 
     if (target == 0) {
-        return gdo_door_open();
+        return gdo_door_open(ctx);
     }
 
     if (target == 10000) {
-        return gdo_door_close();
+        return gdo_door_close(ctx);
     }
 
-    if (g_status.door_position < 0 || g_status.close_ms == 0 || g_status.open_ms == 0 ||
-        g_status.door == GDO_DOOR_STATE_OPENING || g_status.door == GDO_DOOR_STATE_CLOSING) {
-        ESP_LOGW(TAG, "Unable to move to target, door position or durations are unknown or door is moving");
+    if (ctx->status.door_position < 0 || ctx->status.close_ms == 0 || ctx->status.open_ms == 0 ||
+        ctx->status.door == GDO_DOOR_STATE_OPENING || ctx->status.door == GDO_DOOR_STATE_CLOSING) {
+        ESP_LOGW(ctx->tag, "Unable to move to target, door position or durations are unknown or door is moving");
         return ESP_ERR_INVALID_STATE;
     }
 
-    int delta = g_status.door_position - target;
+    int delta = ctx->status.door_position - target;
     int abs_delta = delta < 0 ? -delta : delta;
 
     if ((uint32_t)abs_delta < MOVE_TO_TARGET_NEAR_THRESHOLD) {
-        ESP_LOGI(TAG, "Move to target %.2f%% no-op: already within %.2f%% (current %.2f%%)",
+        ESP_LOGI(ctx->tag, "Move to target %.2f%% no-op: already within %.2f%% (current %.2f%%)",
                  target / 100.0f, MOVE_TO_TARGET_NEAR_THRESHOLD / 100.0f,
-                 g_status.door_position / 100.0f);
-        g_status.door_target = g_status.door_position;
-        queue_event((gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
+                 ctx->status.door_position / 100.0f);
+        ctx->status.door_target = ctx->status.door_position;
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
         return ESP_OK;
     }
 
@@ -513,23 +517,23 @@ esp_err_t gdo_door_move_to_target(uint32_t target) {
     bool opening;
     if (delta > 0) {
         opening = true;
-        duration_ms = (g_status.open_ms / 10000.f) * delta;
+        duration_ms = (ctx->status.open_ms / 10000.f) * delta;
     } else {
         opening = false;
-        duration_ms = (g_status.close_ms / 10000.f) * -delta;
+        duration_ms = (ctx->status.close_ms / 10000.f) * -delta;
     }
 
     if (duration_ms < MOVE_TO_TARGET_MIN_DURATION_MS) {
-        ESP_LOGW(TAG, "Move to target %.2f%% rejected: duration %.0fms < min %" PRIu32
+        ESP_LOGW(ctx->tag, "Move to target %.2f%% rejected: duration %.0fms < min %" PRIu32
                  "ms (delta=%d, open_ms=%u, close_ms=%u). Resetting target to current "
                  "position %.2f%%.",
                  target / 100.0f, duration_ms, MOVE_TO_TARGET_MIN_DURATION_MS, delta,
-                 g_status.open_ms, g_status.close_ms, g_status.door_position / 100.0f);
+                 ctx->status.open_ms, ctx->status.close_ms, ctx->status.door_position / 100.0f);
         // Reset the target to the current position and fire a position event so
         // the host (e.g. cover plugin) can revert any optimistic IS_OPENING /
         // IS_CLOSING state it set in anticipation of this move.
-        g_status.door_target = g_status.door_position;
-        queue_event((gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
+        ctx->status.door_target = ctx->status.door_position;
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -539,21 +543,21 @@ esp_err_t gdo_door_move_to_target(uint32_t target) {
     // direction. The STOP must be pushed out by that same latency so the motor
     // sees the intended pulse width.
     uint32_t stop_delay_ms = (uint32_t)duration_ms + MOVE_TO_TARGET_STOP_OFFSET_MS;
-    if (g_status.toggle_only && g_status.door == GDO_DOOR_STATE_STOPPED &&
-        ((opening && g_status.last_move_direction == GDO_DOOR_STATE_OPENING) ||
-         (!opening && g_status.last_move_direction == GDO_DOOR_STATE_CLOSING))) {
+    if (ctx->status.toggle_only && ctx->status.door == GDO_DOOR_STATE_STOPPED &&
+        ((opening && ctx->status.last_move_direction == GDO_DOOR_STATE_OPENING) ||
+         (!opening && ctx->status.last_move_direction == GDO_DOOR_STATE_CLOSING))) {
         stop_delay_ms += MOVE_TO_TARGET_TOGGLE_DANCE_MS;
     }
 
-    ESP_LOGI(TAG, "Move to target %.2f%% from %.2f%%: %s for %.0fms, STOP scheduled at +%" PRIu32 "ms",
-             target / 100.0f, g_status.door_position / 100.0f,
+    ESP_LOGI(ctx->tag, "Move to target %.2f%% from %.2f%%: %s for %.0fms, STOP scheduled at +%" PRIu32 "ms",
+             target / 100.0f, ctx->status.door_position / 100.0f,
              opening ? "OPEN" : "CLOSE", duration_ms, stop_delay_ms);
 
     gdo_sched_cmd_args_t args = {
         .cmd = (uint32_t)GDO_DOOR_ACTION_STOP,
         .door_cmd = true,
     };
-    err = schedule_command(&args, stop_delay_ms * 1000);
+    err = schedule_command(ctx, &args, stop_delay_ms * 1000);
     if (err != ESP_OK) {
         return err;
     }
@@ -564,9 +568,9 @@ esp_err_t gdo_door_move_to_target(uint32_t target) {
     // The clamp at update_door_state() only fires when target is in the
     // *opposite* direction of motion, so the partial target is preserved
     // through the OPENING/CLOSING transition.
-    err = opening ? gdo_door_open() : gdo_door_close();
+    err = opening ? gdo_door_open(ctx) : gdo_door_close(ctx);
     if (err == ESP_OK) {
-        g_status.door_target = target;
+        ctx->status.door_target = target;
     }
     return err;
 }
@@ -575,20 +579,21 @@ esp_err_t gdo_door_move_to_target(uint32_t target) {
  * @brief Turns the light on.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_light_on(void) {
+esp_err_t gdo_light_on(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
     esp_err_t err = ESP_OK;
 
-    if (g_status.light == GDO_LIGHT_STATE_ON) {
+    if (ctx->status.light == GDO_LIGHT_STATE_ON) {
         return err;
     }
 
-    if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LIGHT_PRESS);
+    if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        return gdo_v1_toggle_cmd(ctx, V1_CMD_TOGGLE_LIGHT_PRESS);
     }
 
-    err = queue_command(GDO_CMD_LIGHT, GDO_LIGHT_ACTION_ON, 0, 0);
+    err = queue_command(ctx, GDO_CMD_LIGHT, GDO_LIGHT_ACTION_ON, 0, 0);
     if (err == ESP_OK) {
-        err = get_status();
+        err = get_status(ctx);
     }
 
     return err;
@@ -598,20 +603,21 @@ esp_err_t gdo_light_on(void) {
  * @brief Turns the light off.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_light_off(void) {
+esp_err_t gdo_light_off(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
     esp_err_t err = ESP_OK;
 
-    if (g_status.light == GDO_LIGHT_STATE_OFF) {
+    if (ctx->status.light == GDO_LIGHT_STATE_OFF) {
         return err;
     }
 
-    if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LIGHT_PRESS);
+    if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        return gdo_v1_toggle_cmd(ctx, V1_CMD_TOGGLE_LIGHT_PRESS);
     }
 
-    err = queue_command(GDO_CMD_LIGHT, GDO_LIGHT_ACTION_OFF, 0, 0);
+    err = queue_command(ctx, GDO_CMD_LIGHT, GDO_LIGHT_ACTION_OFF, 0, 0);
     if (err == ESP_OK) {
-        err = get_status();
+        err = get_status(ctx);
     }
 
     return err;
@@ -622,16 +628,17 @@ esp_err_t gdo_light_off(void) {
  * @return ESP_OK on success, ESP_ERR_NOT_FOUND if current state is unknown,
  * ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_light_toggle(void) {
+esp_err_t gdo_light_toggle(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
     esp_err_t err = ESP_OK;
 
-    if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LIGHT_PRESS);
+    if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        return gdo_v1_toggle_cmd(ctx, V1_CMD_TOGGLE_LIGHT_PRESS);
     }
 
-    err = queue_command(GDO_CMD_LIGHT, GDO_LIGHT_ACTION_TOGGLE, 0, 0);
+    err = queue_command(ctx, GDO_CMD_LIGHT, GDO_LIGHT_ACTION_TOGGLE, 0, 0);
     if (err == ESP_OK) {
-        err = get_status();
+        err = get_status(ctx);
     }
 
     return err;
@@ -641,32 +648,34 @@ esp_err_t gdo_light_toggle(void) {
  * @brief Locks the GDO.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_lock(void) {
-    if (g_status.lock == GDO_LOCK_STATE_LOCKED) {
+esp_err_t gdo_lock(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    if (ctx->status.lock == GDO_LOCK_STATE_LOCKED) {
         return ESP_OK;
     }
 
-    if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
+    if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        return gdo_v1_toggle_cmd(ctx, V1_CMD_TOGGLE_LOCK_PRESS);
     }
 
-    return queue_command(GDO_CMD_LOCK, GDO_LOCK_ACTION_LOCK, 0, 0);
+    return queue_command(ctx, GDO_CMD_LOCK, GDO_LOCK_ACTION_LOCK, 0, 0);
 }
 
 /**
  * @brief Unlocks the GDO.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_unlock(void) {
-    if (g_status.lock == GDO_LOCK_STATE_UNLOCKED) {
+esp_err_t gdo_unlock(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    if (ctx->status.lock == GDO_LOCK_STATE_UNLOCKED) {
         return ESP_OK;
     }
 
-    if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
+    if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        return gdo_v1_toggle_cmd(ctx, V1_CMD_TOGGLE_LOCK_PRESS);
     }
 
-    return queue_command(GDO_CMD_LOCK, GDO_LOCK_ACTION_UNLOCK, 0, 0);
+    return queue_command(ctx, GDO_CMD_LOCK, GDO_LOCK_ACTION_UNLOCK, 0, 0);
 }
 
 /**
@@ -674,12 +683,13 @@ esp_err_t gdo_unlock(void) {
  * @return ESP_OK on success, ESP_ERR_NOT_FOUND if current state is unknown,
  * ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_lock_toggle(void) {
-    if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
+esp_err_t gdo_toggle_lock(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        return gdo_v1_toggle_cmd(ctx, V1_CMD_TOGGLE_LOCK_PRESS);
     }
 
-    return queue_command(GDO_CMD_LOCK, GDO_LOCK_ACTION_TOGGLE, 0, 0);
+    return queue_command(ctx, GDO_CMD_LOCK, GDO_LOCK_ACTION_TOGGLE, 0, 0);
 }
 
 /**
@@ -687,14 +697,15 @@ esp_err_t gdo_lock_toggle(void) {
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails,
  * ESP_ERR_NOT_SUPPORTED if the protocol is secplus v1.
 */
-esp_err_t gdo_activate_learn(void) {
-    if (g_status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
+esp_err_t gdo_activate_learn(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    if (ctx->status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    esp_err_t err = queue_command(GDO_CMD_LEARN, GDO_LEARN_ACTION_ACTIVATE, 0, 0);
+    esp_err_t err = queue_command(ctx, GDO_CMD_LEARN, GDO_LEARN_ACTION_ACTIVATE, 0, 0);
     if (err == ESP_OK) {
-        err = get_status();
+        err = get_status(ctx);
     }
 
     return err;
@@ -705,14 +716,15 @@ esp_err_t gdo_activate_learn(void) {
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails,
  * ESP_ERR_NOT_SUPPORTED if the protocol is secplus v1.
 */
-esp_err_t gdo_deactivate_learn(void) {
-    if (g_status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
+esp_err_t gdo_deactivate_learn(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    if (ctx->status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
         return ESP_ERR_NOT_SUPPORTED;
     }
 
-    esp_err_t err = queue_command(GDO_CMD_LEARN, GDO_LEARN_ACTION_DEACTIVATE, 0, 0);
+    esp_err_t err = queue_command(ctx, GDO_CMD_LEARN, GDO_LEARN_ACTION_DEACTIVATE, 0, 0);
     if (err == ESP_OK) {
-        err = get_status();
+        err = get_status(ctx);
     }
 
     return err;
@@ -724,10 +736,11 @@ esp_err_t gdo_deactivate_learn(void) {
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the type is invalid, ESP_ERR_NO_MEM if the queue is full,
  * ESP_FAIL if the encoding fails, ESP_ERR_NOT_SUPPORTED if the protocol is secplus v1.
 */
-esp_err_t gdo_clear_paired_devices(gdo_paired_device_type_t type) {
+esp_err_t gdo_clear_paired_devices(gdo_handle_t gdo, gdo_paired_device_type_t type) {
+    gdo_ctx_t *ctx = gdo;
     esp_err_t err = ESP_OK;
 
-    if (g_status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
+    if (ctx->status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
         return ESP_ERR_NOT_SUPPORTED;
     }
 
@@ -736,35 +749,35 @@ esp_err_t gdo_clear_paired_devices(gdo_paired_device_type_t type) {
     }
 
     if (type == GDO_PAIRED_DEVICE_TYPE_ALL) {
-        err = queue_command(GDO_CMD_CLEAR_PAIRED_DEVICES, (GDO_PAIRED_DEVICE_TYPE_REMOTE - 1), 0, 0);
+        err = queue_command(ctx, GDO_CMD_CLEAR_PAIRED_DEVICES, (GDO_PAIRED_DEVICE_TYPE_REMOTE - 1), 0, 0);
         if (err != ESP_OK) {
             return err;
         }
 
-        err = queue_command(GDO_CMD_CLEAR_PAIRED_DEVICES, (GDO_PAIRED_DEVICE_TYPE_KEYPAD - 1), 0, 0);
+        err = queue_command(ctx, GDO_CMD_CLEAR_PAIRED_DEVICES, (GDO_PAIRED_DEVICE_TYPE_KEYPAD - 1), 0, 0);
         if (err != ESP_OK) {
             return err;
         }
 
-        err = queue_command(GDO_CMD_CLEAR_PAIRED_DEVICES, (GDO_PAIRED_DEVICE_TYPE_WALL_CONTROL - 1), 0, 0);
+        err = queue_command(ctx, GDO_CMD_CLEAR_PAIRED_DEVICES, (GDO_PAIRED_DEVICE_TYPE_WALL_CONTROL - 1), 0, 0);
         if (err != ESP_OK) {
             return err;
         }
 
-        err = queue_command(GDO_CMD_CLEAR_PAIRED_DEVICES, (GDO_PAIRED_DEVICE_TYPE_ACCESSORY - 1), 0, 0);
+        err = queue_command(ctx, GDO_CMD_CLEAR_PAIRED_DEVICES, (GDO_PAIRED_DEVICE_TYPE_ACCESSORY - 1), 0, 0);
         if (err != ESP_OK) {
             return err;
         }
     } else {
-        err = queue_command(GDO_CMD_CLEAR_PAIRED_DEVICES, (type - 1), 0, 0);
+        err = queue_command(ctx, GDO_CMD_CLEAR_PAIRED_DEVICES, (type - 1), 0, 0);
         if (err != ESP_OK) {
             return err;
         }
     }
 
     // return codes from theses do not indicate command success so skip the rc check
-    get_status();
-    get_paired_devices(type);
+    get_status(ctx);
+    get_paired_devices(ctx, type);
     return err;
 }
 
@@ -773,12 +786,13 @@ esp_err_t gdo_clear_paired_devices(gdo_paired_device_type_t type) {
  * @param rolling_code The rolling code to set.
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the GDO is already synced.
 */
-esp_err_t gdo_set_rolling_code(uint32_t rolling_code) {
-    if (g_status.synced) {
+esp_err_t gdo_set_rolling_code(gdo_handle_t gdo, uint32_t rolling_code) {
+    gdo_ctx_t *ctx = gdo;
+    if (ctx->status.synced) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    g_status.rolling_code = rolling_code;
+    ctx->status.rolling_code = rolling_code;
     return ESP_OK;
 }
 
@@ -787,12 +801,13 @@ esp_err_t gdo_set_rolling_code(uint32_t rolling_code) {
  * @param client_id The client id to set.
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the GDO is already synced.
 */
-esp_err_t gdo_set_client_id(uint32_t client_id) {
-    if (g_status.synced) {
+esp_err_t gdo_set_client_id(gdo_handle_t gdo, uint32_t client_id) {
+    gdo_ctx_t *ctx = gdo;
+    if (ctx->status.synced) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    g_status.client_id = client_id;
+    ctx->status.client_id = client_id;
     return ESP_OK;
 }
 
@@ -802,14 +817,15 @@ esp_err_t gdo_set_client_id(uint32_t client_id) {
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the protocol is invalid,
  * ESP_ERR_INVALID_STATE if the protocol is already set.
 */
-esp_err_t gdo_set_protocol(gdo_protocol_type_t protocol) {
-    if (g_status.protocol > 0 && g_status.protocol < GDO_PROTOCOL_MAX) {
+esp_err_t gdo_set_protocol(gdo_handle_t gdo, gdo_protocol_type_t protocol) {
+    gdo_ctx_t *ctx = gdo;
+    if (ctx->status.protocol > 0 && ctx->status.protocol < GDO_PROTOCOL_MAX) {
         return ESP_ERR_INVALID_STATE;
     }
 
     if (protocol < GDO_PROTOCOL_MAX) {
-        g_status.protocol = protocol;
-        g_protocol_forced = protocol > 0;
+        ctx->status.protocol = protocol;
+        ctx->protocol_forced = protocol > 0;
         return ESP_OK;
     }
     return ESP_ERR_INVALID_ARG;
@@ -820,12 +836,13 @@ esp_err_t gdo_set_protocol(gdo_protocol_type_t protocol) {
  * @param ms The time the door takes to open from fully closed in milliseconds.
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the ms is invalid.
 */
-esp_err_t gdo_set_open_duration(uint16_t ms) {
+esp_err_t gdo_set_open_duration(gdo_handle_t gdo, uint16_t ms) {
+    gdo_ctx_t *ctx = gdo;
     if (ms < 1000 || ms > 65000) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    g_status.open_ms = ms;
+    ctx->status.open_ms = ms;
     return ESP_OK;
 }
 
@@ -834,12 +851,13 @@ esp_err_t gdo_set_open_duration(uint16_t ms) {
  * @param ms The time the door takes to close from fully open in milliseconds.
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the ms is invalid.
 */
-esp_err_t gdo_set_close_duration(uint16_t ms) {
+esp_err_t gdo_set_close_duration(gdo_handle_t gdo, uint16_t ms) {
+    gdo_ctx_t *ctx = gdo;
     if (ms < 1000 || ms > 65000) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    g_status.close_ms = ms;
+    ctx->status.close_ms = ms;
     return ESP_OK;
 }
 
@@ -848,13 +866,14 @@ esp_err_t gdo_set_close_duration(uint16_t ms) {
  * @param ms The minimum time in milliseconds.
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the time is invalid.
 */
-esp_err_t gdo_set_min_command_interval(uint32_t ms) {
+esp_err_t gdo_set_min_command_interval(gdo_handle_t gdo, uint32_t ms) {
+    gdo_ctx_t *ctx = gdo;
     if (ms < 50) {
-        ESP_LOGE(TAG, "Invalid minimum command interval: %" PRIu32, ms);
+        ESP_LOGE(ctx->tag, "Invalid minimum command interval: %" PRIu32, ms);
         return ESP_ERR_INVALID_ARG;
     }
 
-    g_tx_delay_ms = ms;
+    ctx->tx_delay_ms = ms;
     return ESP_OK;
 }
 
@@ -862,8 +881,9 @@ esp_err_t gdo_set_min_command_interval(uint32_t ms) {
  * @brief Enables or disables the toggle only mode, may be required by openers that do not have obstruction sensors connected.
  * @param toggle_only true to enable toggle only mode, false to disable.
 */
-void gdo_set_toggle_only(bool toggle_only) {
-    g_status.toggle_only = toggle_only;
+void gdo_set_toggle_only(gdo_handle_t gdo, bool toggle_only) {
+    gdo_ctx_t *ctx = gdo;
+    ctx->status.toggle_only = toggle_only;
 }
 
 /************************************ LOCAL FUNCTIONS ************************************/
@@ -872,63 +892,64 @@ void gdo_set_toggle_only(bool toggle_only) {
  * @brief This task stated by `gdo_sync()` to sync the state of the GDO with the controller.
  * @details This task will query the GDO for the current state of the door, and device information
  * in a loop until timeout or all information is received. Once complete an event of GDO_SYNC_COMPLETE
- * is queued and The task will then delete itself. The status of the sync is stored in the g_status.synced.
+ * is queued and The task will then delete itself. The status of the sync is stored in ctx->status.synced.
 */
 static void gdo_sync_task(void* arg) {
+    gdo_ctx_t *ctx = (gdo_ctx_t*)arg;
     bool synced = true;
 
-    if (g_status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
-        uart_set_baudrate(g_config.uart_num, 1200);
-        uart_set_parity(g_config.uart_num, UART_PARITY_EVEN);
-        uart_flush(g_config.uart_num);
-        xQueueReset(gdo_event_queue);
+    if (ctx->status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
+        uart_set_baudrate(ctx->config.uart_num, 1200);
+        uart_set_parity(ctx->config.uart_num, UART_PARITY_EVEN);
+        uart_flush(ctx->config.uart_num);
+        xQueueReset(ctx->event_queue);
 
         // Delay forever if there is a smart panel connected to allow it to come online and sync before we do anything.
-        ulTaskNotifyTake(pdTRUE, g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL ? portMAX_DELAY : pdMS_TO_TICKS(2500));
+        ulTaskNotifyTake(pdTRUE, ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL ? portMAX_DELAY : pdMS_TO_TICKS(2500));
 
-        if (g_status.door == GDO_DOOR_STATE_UNKNOWN) {
-            ESP_LOGW(TAG, "V1 panel not found, trying emulation");
+        if (ctx->status.door == GDO_DOOR_STATE_UNKNOWN) {
+            ESP_LOGW(ctx->tag, "V1 panel not found, trying emulation");
             esp_timer_create_args_t timer_args = {
                 .callback = v1_status_timer_cb,
-                .arg = NULL,
+                .arg = ctx,
                 .dispatch_method = ESP_TIMER_TASK,
                 .name = "v1_status_timer"
             };
 
             esp_timer_handle_t v1_status_timer;
             if (esp_timer_create(&timer_args, &v1_status_timer) != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to create V1 status timer");
+                ESP_LOGE(ctx->tag, "Failed to create V1 status timer");
                 synced = false;
                 goto done;
             } else {
-                uart_flush(g_config.uart_num);
-                xQueueReset(gdo_event_queue);
+                uart_flush(ctx->config.uart_num);
+                xQueueReset(ctx->event_queue);
                 esp_timer_start_periodic(v1_status_timer, 250 * 1000);
             }
 
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
 
-            if (g_status.door == GDO_DOOR_STATE_UNKNOWN && !g_protocol_forced) {
-                ESP_LOGW(TAG, "secplus V1 panel emulation failed, trying secplus V2 panel emulation");
+            if (ctx->status.door == GDO_DOOR_STATE_UNKNOWN && !ctx->protocol_forced) {
+                ESP_LOGW(ctx->tag, "secplus V1 panel emulation failed, trying secplus V2 panel emulation");
                 esp_timer_stop(v1_status_timer);
                 esp_timer_delete(v1_status_timer);
             } else {
                 goto done;
             }
         } else {
-            ESP_LOGI(TAG, "V1 panel found");
-            g_status.protocol = GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL;
+            ESP_LOGI(ctx->tag, "V1 panel found");
+            ctx->status.protocol = GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL;
             goto done;
         }
     }
 
     uint32_t timeout = esp_timer_get_time() / 1000 + 5000;
     uint8_t sync_stage = 0;
-    g_status.protocol = GDO_PROTOCOL_SEC_PLUS_V2;
-    uart_set_baudrate(g_config.uart_num, 9600);
-    uart_set_parity(g_config.uart_num, UART_PARITY_DISABLE);
-    uart_flush(g_config.uart_num);
-    xQueueReset(gdo_event_queue);
+    ctx->status.protocol = GDO_PROTOCOL_SEC_PLUS_V2;
+    uart_set_baudrate(ctx->config.uart_num, 9600);
+    uart_set_parity(ctx->config.uart_num, UART_PARITY_DISABLE);
+    uart_flush(ctx->config.uart_num);
+    xQueueReset(ctx->event_queue);
 
     for (;;) {
         if ((esp_timer_get_time() / 1000) > timeout) {
@@ -936,85 +957,85 @@ static void gdo_sync_task(void* arg) {
             break;
         }
 
-        vTaskDelay(pdMS_TO_TICKS((g_tx_delay_ms * 2 > 250) ? g_tx_delay_ms * 2 : 250));
+        vTaskDelay(pdMS_TO_TICKS((ctx->tx_delay_ms * 2 > 250) ? ctx->tx_delay_ms * 2 : 250));
 
-        if (g_status.door == GDO_DOOR_STATE_UNKNOWN) {
-            ESP_LOGV(TAG, "SYNC TASK: Getting status");
-            get_status();
+        if (ctx->status.door == GDO_DOOR_STATE_UNKNOWN) {
+            ESP_LOGV(ctx->tag, "SYNC TASK: Getting status");
+            get_status(ctx);
             continue;
         } else if (sync_stage < 1) {
             sync_stage = 1;
             timeout += 1000;
         }
 
-        if (g_status.openings == 0) {
-            ESP_LOGI(TAG, "SYNC TASK: Getting openings");
-            get_openings();
+        if (ctx->status.openings == 0) {
+            ESP_LOGI(ctx->tag, "SYNC TASK: Getting openings");
+            get_openings(ctx);
             continue;
         } else if (sync_stage < 2) {
             sync_stage = 2;
             timeout += 1000;
         }
 
-        if (g_status.paired_devices.total_all == GDO_PAIRED_DEVICE_COUNT_UNKNOWN) {
-            ESP_LOGI(TAG, "SYNC TASK: Getting all paired devices");
-            get_paired_devices(GDO_PAIRED_DEVICE_TYPE_ALL);
+        if (ctx->status.paired_devices.total_all == GDO_PAIRED_DEVICE_COUNT_UNKNOWN) {
+            ESP_LOGI(ctx->tag, "SYNC TASK: Getting all paired devices");
+            get_paired_devices(ctx, GDO_PAIRED_DEVICE_TYPE_ALL);
             continue;
         } else if (sync_stage < 3) {
             sync_stage = 3;
             timeout += 1000;
         }
 
-        if (g_status.paired_devices.total_remotes == GDO_PAIRED_DEVICE_COUNT_UNKNOWN) {
-            ESP_LOGI(TAG, "SYNC TASK: Getting remotes");
-            get_paired_devices(GDO_PAIRED_DEVICE_TYPE_REMOTE);
+        if (ctx->status.paired_devices.total_remotes == GDO_PAIRED_DEVICE_COUNT_UNKNOWN) {
+            ESP_LOGI(ctx->tag, "SYNC TASK: Getting remotes");
+            get_paired_devices(ctx, GDO_PAIRED_DEVICE_TYPE_REMOTE);
             continue;
         } else if (sync_stage < 4) {
             sync_stage = 4;
             timeout += 1000;
         }
 
-        if (g_status.paired_devices.total_keypads == GDO_PAIRED_DEVICE_COUNT_UNKNOWN) {
-            ESP_LOGI(TAG, "SYNC TASK: Getting keypads");
-            get_paired_devices(GDO_PAIRED_DEVICE_TYPE_KEYPAD);
+        if (ctx->status.paired_devices.total_keypads == GDO_PAIRED_DEVICE_COUNT_UNKNOWN) {
+            ESP_LOGI(ctx->tag, "SYNC TASK: Getting keypads");
+            get_paired_devices(ctx, GDO_PAIRED_DEVICE_TYPE_KEYPAD);
             continue;
         } else if (sync_stage < 5) {
             sync_stage = 5;
             timeout += 1000;
         }
 
-        if (g_status.paired_devices.total_wall_controls == GDO_PAIRED_DEVICE_COUNT_UNKNOWN) {
-            ESP_LOGI(TAG, "SYNC TASK: Getting wall controls");
-            get_paired_devices(GDO_PAIRED_DEVICE_TYPE_WALL_CONTROL);
+        if (ctx->status.paired_devices.total_wall_controls == GDO_PAIRED_DEVICE_COUNT_UNKNOWN) {
+            ESP_LOGI(ctx->tag, "SYNC TASK: Getting wall controls");
+            get_paired_devices(ctx, GDO_PAIRED_DEVICE_TYPE_WALL_CONTROL);
             continue;
         } else if (sync_stage < 6) {
             sync_stage = 6;
             timeout += 1000;
         }
 
-        if (g_status.paired_devices.total_accessories == GDO_PAIRED_DEVICE_COUNT_UNKNOWN) {
-            ESP_LOGI(TAG, "SYNC TASK: Getting accessories");
-            get_paired_devices(GDO_PAIRED_DEVICE_TYPE_ACCESSORY);
+        if (ctx->status.paired_devices.total_accessories == GDO_PAIRED_DEVICE_COUNT_UNKNOWN) {
+            ESP_LOGI(ctx->tag, "SYNC TASK: Getting accessories");
+            get_paired_devices(ctx, GDO_PAIRED_DEVICE_TYPE_ACCESSORY);
             continue;
         }
 
-        queue_event((gdo_event_t){GDO_EVENT_PAIRED_DEVICES_UPDATE});
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_PAIRED_DEVICES_UPDATE});
         break;
     }
 
 done:
-    g_status.synced = synced;
+    ctx->status.synced = synced;
 
     if (synced) {
-        if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-            g_status.toggle_only = true;
+        if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+            ctx->status.toggle_only = true;
         }
-    } else if (!g_protocol_forced) {
-        g_status.protocol = 0;
+    } else if (!ctx->protocol_forced) {
+        ctx->status.protocol = 0;
     }
 
-    queue_event((gdo_event_t){GDO_EVENT_SYNC_COMPLETE});
-    gdo_sync_task_handle = NULL;
+    queue_event(ctx, (gdo_event_t){GDO_EVENT_SYNC_COMPLETE});
+    ctx->sync_task_handle = NULL;
     vTaskDelete(NULL);
 }
 
@@ -1022,8 +1043,8 @@ done:
  * @brief Handles the obstruction interrupt and increments the count in the stats struct.
 */
 static void IRAM_ATTR obst_isr_handler(void* arg) {
-    gdo_obstruction_stats_t *stats = (gdo_obstruction_stats_t*)arg;
-    ++stats->count;
+    gdo_ctx_t *ctx = (gdo_ctx_t*)arg;
+    ++ctx->obst_stats.count;
 }
 
 /******************************* TIMER CALLBACKS ************************************/
@@ -1035,7 +1056,8 @@ static void IRAM_ATTR obst_isr_handler(void* arg) {
  * When the obstruction state changes an event of GDO_EVENT_OBST is queued.
 */
 static void obst_timer_cb(void* arg) {
-    gdo_obstruction_stats_t *stats = (gdo_obstruction_stats_t*)arg;
+    gdo_ctx_t *ctx = (gdo_ctx_t*)arg;
+    gdo_obstruction_stats_t *stats = &ctx->obst_stats;
     int64_t micros_now = esp_timer_get_time();
     gdo_obstruction_state_t obs_state = GDO_OBSTRUCTION_STATE_MAX;
 
@@ -1043,7 +1065,7 @@ static void obst_timer_cb(void* arg) {
         stats->sleep_micros = 0;
         obs_state = GDO_OBSTRUCTION_STATE_CLEAR;
     } else if (stats->count == 0) {
-        if (!gpio_get_level(g_config.obst_in_pin)) {
+        if (!gpio_get_level(ctx->config.obst_in_pin)) {
             stats->sleep_micros = micros_now;
             obs_state = GDO_OBSTRUCTION_STATE_CLEAR;
         } else if (micros_now - stats->sleep_micros > 700000) {
@@ -1053,9 +1075,9 @@ static void obst_timer_cb(void* arg) {
 
     stats->count = 0;
 
-    if (obs_state != GDO_OBSTRUCTION_STATE_MAX && obs_state != g_status.obstruction) {
-        update_obstruction_state(obs_state);
-        queue_event((gdo_event_t){GDO_EVENT_OBST});
+    if (obs_state != GDO_OBSTRUCTION_STATE_MAX && obs_state != ctx->status.obstruction) {
+        update_obstruction_state(ctx, obs_state);
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_OBST});
     }
 }
 
@@ -1064,7 +1086,8 @@ static void obst_timer_cb(void* arg) {
  * after 3 seconds unless reset. This will clear the motion detected state if not reset.
 */
 static void motion_detect_timer_cb(void* arg) {
-    update_motion_state(GDO_MOTION_STATE_CLEAR);
+    gdo_ctx_t *ctx = (gdo_ctx_t*)arg;
+    update_motion_state(ctx, GDO_MOTION_STATE_CLEAR);
 }
 
 /**
@@ -1072,37 +1095,38 @@ static void motion_detect_timer_cb(void* arg) {
  * `GDO_EVENT_DOOR_POSITION_UPDATE` every 500ms until the door stops.
 */
 static void door_position_sync_timer_cb(void* arg) {
-    int32_t duration = (esp_timer_get_time() / 1000) - g_door_start_moving_ms;
-    float direction_ms = g_status.door == GDO_DOOR_STATE_OPENING ? -g_status.open_ms : g_status.close_ms;
+    gdo_ctx_t *ctx = (gdo_ctx_t*)arg;
+    int32_t duration = (esp_timer_get_time() / 1000) - ctx->door_start_moving_ms;
+    float direction_ms = ctx->status.door == GDO_DOOR_STATE_OPENING ? -ctx->status.open_ms : ctx->status.close_ms;
     float delta = (duration / direction_ms) * 10000.0f;
 
-    g_status.door_position += delta;
-    if (g_status.door_position < 0) {
-        g_status.door_position = 0;
-    } else if (g_status.door_position > 10000) {
-        g_status.door_position = 10000;
+    ctx->status.door_position += delta;
+    if (ctx->status.door_position < 0) {
+        ctx->status.door_position = 0;
+    } else if (ctx->status.door_position > 10000) {
+        ctx->status.door_position = 10000;
     }
 
-    g_door_start_moving_ms += duration;
+    ctx->door_start_moving_ms += duration;
 
     // For a partial-target move, clamp the estimate at the target and stop the timer.
     // The motor keeps running until the scheduled STOP fires; letting the estimate
     // sail past the target is what makes a small physical overshoot look like 10%.
     bool partial_target_reached =
-        (g_status.door == GDO_DOOR_STATE_OPENING &&
-         g_status.door_target > 0 && g_status.door_position <= g_status.door_target) ||
-        (g_status.door == GDO_DOOR_STATE_CLOSING &&
-         g_status.door_target < 10000 && g_status.door_position >= g_status.door_target);
+        (ctx->status.door == GDO_DOOR_STATE_OPENING &&
+         ctx->status.door_target > 0 && ctx->status.door_position <= ctx->status.door_target) ||
+        (ctx->status.door == GDO_DOOR_STATE_CLOSING &&
+         ctx->status.door_target < 10000 && ctx->status.door_position >= ctx->status.door_target);
 
     if (partial_target_reached) {
-        g_status.door_position = g_status.door_target;
+        ctx->status.door_position = ctx->status.door_target;
     }
 
-    if (g_status.door_position == 0 || g_status.door_position == 10000 || partial_target_reached) {
-        esp_timer_stop(door_position_sync_timer);
+    if (ctx->status.door_position == 0 || ctx->status.door_position == 10000 || partial_target_reached) {
+        esp_timer_stop(ctx->door_position_sync_timer);
     }
 
-    queue_event((gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
+    queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
 }
 
 /**
@@ -1111,13 +1135,14 @@ static void door_position_sync_timer_cb(void* arg) {
 */
 static void scheduled_cmd_timer_cb(void* arg) {
     gdo_sched_cmd_args_t *args = (gdo_sched_cmd_args_t*)arg;
+    gdo_ctx_t *ctx = args->ctx;
 
     if (args->door_cmd) {
-        ESP_LOGI(TAG, "Scheduled door action %" PRIu32 " firing at %.2f%%",
-                 args->cmd, g_status.door_position / 100.0f);
-        send_door_action((gdo_door_action_t)args->cmd);
+        ESP_LOGI(ctx->tag, "Scheduled door action %" PRIu32 " firing at %.2f%%",
+                 args->cmd, ctx->status.door_position / 100.0f);
+        send_door_action(ctx, (gdo_door_action_t)args->cmd);
     } else {
-        queue_command((gdo_command_t)args->cmd, args->nibble, args->byte1, args->byte2);
+        queue_command(ctx, (gdo_command_t)args->cmd, args->nibble, args->byte1, args->byte2);
     }
 
     // Command timers are one-shot, delete the timer and free the args.
@@ -1130,12 +1155,12 @@ static void scheduled_cmd_timer_cb(void* arg) {
  * every 250ms if no wall panel is detected.
 */
 static void v1_status_timer_cb(void* arg) {
+    gdo_ctx_t *ctx = (gdo_ctx_t*)arg;
     const char secplus1_cmds[] = { 0x35, 0x35, 0x35, 0x35, 0x33, 0x33, 0x53, 0x53, 0x38,
                                    0x3A, 0x3A, 0x3A, 0x39, 0x38, 0x3A, 0x38, 0x3A, 0x39, 0x3A };
-    static uint8_t index = 0;
-    queue_v1_command((gdo_v1_command_t)secplus1_cmds[index++]);
-    if (index == 18) {
-        index = 15;
+    queue_v1_command(ctx, (gdo_v1_command_t)secplus1_cmds[ctx->v1_status_index++]);
+    if (ctx->v1_status_index == 18) {
+        ctx->v1_status_index = 15;
     }
 }
 
@@ -1145,8 +1170,9 @@ static void v1_status_timer_cb(void* arg) {
 */
 static void scheduled_event_timer_cb(void* arg) {
     gdo_sched_evt_args_t *args = (gdo_sched_evt_args_t*)arg;
-    if (queue_event((gdo_event_t){args->event}) != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to queue scheduled event");
+    gdo_ctx_t *ctx = args->ctx;
+    if (queue_event(ctx, (gdo_event_t){args->event}) != ESP_OK) {
+        ESP_LOGE(ctx->tag, "Failed to queue scheduled event");
     }
 
     // Event timers are one-shot, delete the timer and free the args.
@@ -1161,7 +1187,7 @@ static void scheduled_event_timer_cb(void* arg) {
  * @param cmd_args A structure containing the command and arguments to send to the GDO.
  * @param time_us The time in microseconds to send the command, must be more than 50 microseconds.
 */
-static esp_err_t schedule_command(gdo_sched_cmd_args_t *cmd_args, uint32_t time_us) {
+static esp_err_t schedule_command(gdo_ctx_t *ctx, gdo_sched_cmd_args_t *cmd_args, uint32_t time_us) {
     esp_err_t err = ESP_OK;
     if (!cmd_args || time_us < 50) {
         return ESP_ERR_INVALID_ARG;
@@ -1176,6 +1202,7 @@ static esp_err_t schedule_command(gdo_sched_cmd_args_t *cmd_args, uint32_t time_
     }
 
     *args = *cmd_args;
+    args->ctx = ctx;
     esp_timer_create_args_t timer_args = {
         .callback = scheduled_cmd_timer_cb,
         .arg = args,
@@ -1202,7 +1229,7 @@ static esp_err_t schedule_command(gdo_sched_cmd_args_t *cmd_args, uint32_t time_
  * @param event The event to send to the main event queue.
  * @param time_us The time in microseconds to send the event, must be more than 50 microseconds.
 */
-static esp_err_t schedule_event(gdo_event_type_t event, uint32_t time_us) {
+static esp_err_t schedule_event(gdo_ctx_t *ctx, gdo_event_type_t event, uint32_t time_us) {
     esp_err_t err = ESP_OK;
     if (time_us < 50) {
         return ESP_ERR_INVALID_ARG;
@@ -1213,6 +1240,7 @@ static esp_err_t schedule_event(gdo_event_type_t event, uint32_t time_us) {
         return ESP_ERR_NO_MEM;
     }
 
+    event_arg->ctx = ctx;
     event_arg->event = event;
     esp_timer_create_args_t timer_args = {
         .callback = scheduled_event_timer_cb,
@@ -1241,14 +1269,14 @@ static esp_err_t schedule_event(gdo_event_type_t event, uint32_t time_us) {
  * @param time_us The time in microseconds to send the command, must be more than 50 microseconds.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full.
 */
-static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd) {
-    esp_err_t err = queue_v1_command(cmd);
+static esp_err_t gdo_v1_toggle_cmd(gdo_ctx_t *ctx, gdo_v1_command_t cmd) {
+    esp_err_t err = queue_v1_command(ctx, cmd);
     if (err == ESP_OK) {
         gdo_sched_cmd_args_t args = {
             .cmd = (uint32_t)cmd + 1, // release is always 1 higher than press
             .door_cmd = false,
         };
-        return schedule_command(&args, g_tx_delay_ms * 1000);
+        return schedule_command(ctx, &args, ctx->tx_delay_ms * 1000);
     }
 
     return err;
@@ -1259,8 +1287,8 @@ static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd) {
  * @param command The command to send to the GDO.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full.
 */
-static esp_err_t queue_v1_command(gdo_v1_command_t command) {
-    return queue_command((gdo_command_t)command, 0, 0, 0);
+static esp_err_t queue_v1_command(gdo_ctx_t *ctx, gdo_v1_command_t command) {
+    return queue_command(ctx, (gdo_command_t)command, 0, 0, 0);
 }
 
 /**
@@ -1273,8 +1301,8 @@ static esp_err_t queue_v1_command(gdo_v1_command_t command) {
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the driver is not initialized,
  *  ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2) {
-    if (!gdo_tx_queue) {
+static esp_err_t queue_command(gdo_ctx_t *ctx, gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2) {
+    if (!ctx->tx_queue) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -1284,27 +1312,27 @@ static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t by
     message.sent_ms = esp_timer_get_time() / 1000;
 
     // if we are here without a protocol defined then V1 testing failed, proceed with v2
-    if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+    if (ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
         uint64_t cmd = command;
-        uint64_t fixed = ((cmd & ~0xff) << 24) | g_status.client_id;
+        uint64_t fixed = ((cmd & ~0xff) << 24) | ctx->status.client_id;
         uint32_t data = (byte2 << 24) | (byte1 << 16) | (nibble << 8) | (cmd & 0xff);
 
-        if (encode_wireline(g_status.rolling_code, fixed, data, message.packet) != 0) {
+        if (encode_wireline(ctx->status.rolling_code, fixed, data, message.packet) != 0) {
             free(message.packet);
             return ESP_FAIL;
         }
 
-        g_status.rolling_code++;
+        ctx->status.rolling_code++;
     } else {
         *message.packet = command;
     }
 
-    print_buffer(g_status.protocol, message.packet, true);
-    if (xQueueSendToBack(gdo_tx_queue, &message, 0) == pdFALSE) {
+    print_buffer(ctx->status.protocol, message.packet, true);
+    if (xQueueSendToBack(ctx->tx_queue, &message, 0) == pdFALSE) {
         return ESP_ERR_NO_MEM;
     }
 
-    return queue_event((gdo_event_t){GDO_EVENT_TX_PENDING});
+    return queue_event(ctx, (gdo_event_t){GDO_EVENT_TX_PENDING});
 }
 
 /**
@@ -1312,50 +1340,50 @@ static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t by
  * @param packet The packet to send to the GDO.
  * @return ESP_OK on success, other non-zero errors from the UART driver.
 */
-static esp_err_t transmit_packet(uint8_t *packet) {
+static esp_err_t transmit_packet(gdo_ctx_t *ctx, uint8_t *packet) {
     esp_err_t err = ESP_OK;
 
-    if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+    if (ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
         // The packet transmission needs to start with a break, which is a low signal for approximately 13 bit times.
         // Since the UART driver does not support a break signal, we set the baud rate to 6900  and write a single
         // byte of 0x00 to simulate the break. 8 data bits + 1 start bit = ~1305us of low time, then 144us time high for the stop.
         // This is close enough to the 13 bit times required for a break.
-        err = uart_set_baudrate(g_config.uart_num, 6900);
+        err = uart_set_baudrate(ctx->config.uart_num, 6900);
         if (err != ESP_OK) {
             return err;
         }
 
         uint8_t start = 0x0;
-        if (uart_write_bytes(g_config.uart_num, &start, 1) < 0) {
+        if (uart_write_bytes(ctx->config.uart_num, &start, 1) < 0) {
             return ESP_FAIL;
         }
 
         // wait until sent then revert to 9600 baud to send the packet
-        err = uart_wait_tx_done(g_config.uart_num, portMAX_DELAY);
+        err = uart_wait_tx_done(ctx->config.uart_num, portMAX_DELAY);
         if (err != ESP_OK) {
             return err;
         }
 
-        err = uart_set_baudrate(g_config.uart_num, 9600);
+        err = uart_set_baudrate(ctx->config.uart_num, 9600);
         if (err != ESP_OK) {
             return err;
         }
 
-        if (uart_write_bytes(g_config.uart_num, packet, GDO_PACKET_SIZE) < 0) {
+        if (uart_write_bytes(ctx->config.uart_num, packet, GDO_PACKET_SIZE(ctx)) < 0) {
             return ESP_FAIL;
         }
 
         // make sure to finish this packet before returning incase there is another in the queue
         // so we don't change the baud rate in the middle of this packet
-        err = uart_wait_tx_done(g_config.uart_num, portMAX_DELAY);
+        err = uart_wait_tx_done(ctx->config.uart_num, portMAX_DELAY);
         if (err != ESP_OK) {
             return err;
         }
 
         // flush the rx buffer since it will now have the data we just sent.
-        err = uart_flush_input(g_config.uart_num);
+        err = uart_flush_input(ctx->config.uart_num);
     } else { // secplus v1, just send the byte
-        if (uart_write_bytes(g_config.uart_num, packet, 1) < 0) {
+        if (uart_write_bytes(ctx->config.uart_num, packet, 1) < 0) {
             return ESP_FAIL;
         }
     }
@@ -1367,7 +1395,7 @@ static esp_err_t transmit_packet(uint8_t *packet) {
  * @brief Decodes a packet received from the GDO and updates the status.
  * @param packet The packet received from the GDO.
 */
-static void decode_v1_packet(uint8_t *packet) {
+static void decode_v1_packet(gdo_ctx_t *ctx, uint8_t *packet) {
     gdo_v1_command_t cmd = (gdo_v1_command_t)packet[0];
     uint8_t resp = packet[1];
 
@@ -1386,20 +1414,20 @@ static void decode_v1_packet(uint8_t *packet) {
         } else if (val == 0x4) {
             door_state = GDO_DOOR_STATE_CLOSING;
         }
-        update_door_state(door_state);
+        update_door_state(ctx, door_state);
     } else if (cmd == V1_CMD_QUERY_DOOR_STATUS_0x37) {
-        queue_v1_command(V1_CMD_QUERY_OTHER_STATUS);
+        queue_v1_command(ctx, V1_CMD_QUERY_OTHER_STATUS);
     } else if (cmd == V1_CMD_QUERY_OTHER_STATUS) {
-        update_light_state((gdo_light_state_t)((resp >> 2) & 1));
-        update_lock_state((gdo_lock_state_t)((~resp >> 3) & 1));
+        update_light_state(ctx, (gdo_light_state_t)((resp >> 2) & 1));
+        update_lock_state(ctx, (gdo_lock_state_t)((~resp >> 3) & 1));
     } else if (cmd == V1_CMD_OBSTRUCTION) {
-        update_obstruction_state(resp == 0 ? GDO_OBSTRUCTION_STATE_CLEAR : GDO_OBSTRUCTION_STATE_OBSTRUCTED);
+        update_obstruction_state(ctx, resp == 0 ? GDO_OBSTRUCTION_STATE_CLEAR : GDO_OBSTRUCTION_STATE_OBSTRUCTED);
     } else if (cmd == V1_CMD_TOGGLE_DOOR_PRESS) {
-        update_button_state(GDO_BUTTON_STATE_PRESSED);
+        update_button_state(ctx, GDO_BUTTON_STATE_PRESSED);
     } else if (cmd == V1_CMD_TOGGLE_DOOR_RELEASE ) {
-        update_button_state(GDO_BUTTON_STATE_RELEASED);
+        update_button_state(ctx, GDO_BUTTON_STATE_RELEASED);
     } else {
-        ESP_LOGD(TAG, "Unhandled command: %02x, resp: %02x", cmd, resp);
+        ESP_LOGD(ctx->tag, "Unhandled command: %02x, resp: %02x", cmd, resp);
     }
 }
 
@@ -1407,24 +1435,21 @@ static void decode_v1_packet(uint8_t *packet) {
  * @brief Decodes a packet received from the GDO and updates the status.
  * @param packet The packet received from the GDO.
 */
-static void decode_packet(uint8_t *packet) {
+static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
     uint32_t rolling = 0;
     uint64_t fixed = 0;
     uint32_t data = 0;
     uint32_t time_now = esp_timer_get_time() / 1000;
 
-    static uint32_t last_obstruction_time = 0;
-    static bool obst_clear_from_status = false;
-
     decode_wireline(packet, &rolling, &fixed, &data);
 
     data &= ~0xf000;
 
-    if ((fixed & 0xFFFFFFFF) == g_status.client_id) { // my commands
-        ESP_LOGE(TAG, "received mine: rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
+    if ((fixed & 0xFFFFFFFF) == ctx->status.client_id) { // my commands
+        ESP_LOGE(ctx->tag, "received mine: rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
         return;
     } else {
-        ESP_LOGI(TAG, "received rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
+        ESP_LOGI(ctx->tag, "received rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
     }
 
     gdo_command_t cmd = ((fixed >> 24) & 0xf00) | (data & 0xff);
@@ -1432,41 +1457,41 @@ static void decode_packet(uint8_t *packet) {
     uint8_t byte1 = (data >> 16) & 0xff;
     uint8_t byte2 = (data >> 24) & 0xff;
 
-    ESP_LOGI(TAG, "cmd=%03x (%s) byte2=%02x byte1=%02x nibble=%01x", cmd, cmd_to_string(cmd), byte2, byte1, nibble);
+    ESP_LOGI(ctx->tag, "cmd=%03x (%s) byte2=%02x byte1=%02x nibble=%01x", cmd, cmd_to_string(cmd), byte2, byte1, nibble);
 
     if (cmd == GDO_CMD_STATUS) {
-        update_door_state((gdo_door_state_t)nibble);
-        update_light_state((gdo_light_state_t)((byte2 >> 1) & 1));
-        update_lock_state((gdo_lock_state_t)(byte2 & 1));
-        update_learn_state((gdo_learn_state_t)((byte2 >> 5) & 1));
-        if (g_config.obst_from_status &&
-            (g_status.obstruction == GDO_OBSTRUCTION_STATE_MAX || obst_clear_from_status)) {
-            update_obstruction_state((gdo_obstruction_state_t)((byte1 >> 6) & 1));
-            if (g_status.obstruction == GDO_OBSTRUCTION_STATE_CLEAR) {
-                obst_clear_from_status = false;
+        update_door_state(ctx, (gdo_door_state_t)nibble);
+        update_light_state(ctx, (gdo_light_state_t)((byte2 >> 1) & 1));
+        update_lock_state(ctx, (gdo_lock_state_t)(byte2 & 1));
+        update_learn_state(ctx, (gdo_learn_state_t)((byte2 >> 5) & 1));
+        if (ctx->config.obst_from_status &&
+            (ctx->status.obstruction == GDO_OBSTRUCTION_STATE_MAX || ctx->obst_clear_from_status)) {
+            update_obstruction_state(ctx, (gdo_obstruction_state_t)((byte1 >> 6) & 1));
+            if (ctx->status.obstruction == GDO_OBSTRUCTION_STATE_CLEAR) {
+                ctx->obst_clear_from_status = false;
             }
         }
     } else if (cmd == GDO_CMD_LIGHT) {
-        handle_light_action((gdo_light_action_t)nibble);
+        handle_light_action(ctx, (gdo_light_action_t)nibble);
     } else if (cmd == GDO_CMD_MOTOR_ON) {
-        update_motor_state(GDO_MOTOR_STATE_ON);
+        update_motor_state(ctx, GDO_MOTOR_STATE_ON);
     } else if (cmd == GDO_CMD_DOOR_ACTION) {
-        update_button_state((gdo_button_state_t)((byte1 & 1) == 1) ?
+        update_button_state(ctx, (gdo_button_state_t)((byte1 & 1) == 1) ?
                              GDO_BUTTON_STATE_PRESSED : GDO_BUTTON_STATE_RELEASED);
     } else if (cmd == GDO_CMD_MOTION) {
-        update_motion_state(GDO_MOTION_STATE_DETECTED);
+        update_motion_state(ctx, GDO_MOTION_STATE_DETECTED);
     } else if (cmd == GDO_CMD_OPENINGS) {
-        update_openings(nibble, ((byte1 << 8) | byte2));
+        update_openings(ctx, nibble, ((byte1 << 8) | byte2));
     } else if (cmd == GDO_CMD_SET_TTC) {
-        update_ttc((byte1 << 8) | byte2);
+        update_ttc(ctx, (byte1 << 8) | byte2);
     } else if (cmd == GDO_CMD_PAIRED_DEVICES) {
-        update_paired_devices(nibble, byte2);
+        update_paired_devices(ctx, nibble, byte2);
     } else if (cmd == GDO_CMD_BATTERY_STATUS) {
-        update_battery_state(byte1);
+        update_battery_state(ctx, byte1);
     } else if (cmd == GDO_CMD_OBST_1) {
-        if (g_status.door == GDO_DOOR_STATE_OPEN || g_status.door == GDO_DOOR_STATE_CLOSING) {
-            g_status.door = GDO_DOOR_STATE_OPEN; // if the obstruction sensor tripped the door will go back to open state.
-            queue_event((gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
+        if (ctx->status.door == GDO_DOOR_STATE_OPEN || ctx->status.door == GDO_DOOR_STATE_CLOSING) {
+            ctx->status.door = GDO_DOOR_STATE_OPEN; // if the obstruction sensor tripped the door will go back to open state.
+            queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
         }
 
         /*
@@ -1478,22 +1503,22 @@ static void decode_packet(uint8_t *packet) {
          * because many obstruction events will be sent when a long obstruction is cleared so this
          * avoids an incorrect state being reported.
          */
-        if (g_config.obst_from_status && time_now - last_obstruction_time > 1000) {
-            if (obst_clear_from_status) {
-                get_status();
+        if (ctx->config.obst_from_status && time_now - ctx->last_obstruction_time > 1000) {
+            if (ctx->obst_clear_from_status) {
+                get_status(ctx);
             } else {
-                update_obstruction_state(g_status.obstruction == GDO_OBSTRUCTION_STATE_OBSTRUCTED ? GDO_OBSTRUCTION_STATE_CLEAR : GDO_OBSTRUCTION_STATE_OBSTRUCTED);
+                update_obstruction_state(ctx, ctx->status.obstruction == GDO_OBSTRUCTION_STATE_OBSTRUCTED ? GDO_OBSTRUCTION_STATE_CLEAR : GDO_OBSTRUCTION_STATE_OBSTRUCTED);
             }
-            last_obstruction_time = time_now;
+            ctx->last_obstruction_time = time_now;
         }
-    } else if (g_config.obst_from_status && cmd == GDO_CMD_PAIR_3_RESP) {
+    } else if (ctx->config.obst_from_status && cmd == GDO_CMD_PAIR_3_RESP) {
         if (byte1 == 0x0e) {
-            ESP_LOGI(TAG, "Long duration obstruction detected");
-            obst_clear_from_status = true;
-            last_obstruction_time = time_now;
+            ESP_LOGI(ctx->tag, "Long duration obstruction detected");
+            ctx->obst_clear_from_status = true;
+            ctx->last_obstruction_time = time_now;
         }
     } else {
-        ESP_LOGD(TAG, "Unhandled command: %03x (%s)", cmd, cmd_to_string(cmd));
+        ESP_LOGD(ctx->tag, "Unhandled command: %03x (%s)", cmd, cmd_to_string(cmd));
     }
 }
 
@@ -1501,6 +1526,7 @@ static void decode_packet(uint8_t *packet) {
  * @brief Main task that handles all the events from the UART and other tasks.
 */
 static void gdo_main_task(void* arg) {
+    gdo_ctx_t *ctx = (gdo_ctx_t*)arg;
     uint8_t rx_buffer[RX_BUFFER_SIZE * 2]; // double the size to prevent overflow
     uint16_t rx_buf_index = 0;
     uint8_t rx_pending = 0;
@@ -1511,59 +1537,59 @@ static void gdo_main_task(void* arg) {
     uint32_t last_tx_time = 0;
 
     for (;;) {
-        if (xQueueReceive(gdo_event_queue, (void*)&event, (TickType_t)portMAX_DELAY)) {
+        if (xQueueReceive(ctx->event_queue, (void*)&event, (TickType_t)portMAX_DELAY)) {
             cb_event = GDO_CB_EVENT_MAX;
 
             switch ((int)event.gdo_event) {
             case UART_BREAK:
                 // All messages from the GDO start with a break if using V2 protocol.
-                if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+                if (ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
                     ++rx_pending;
                 }
                 break;
             case UART_DATA: {
                 uint16_t rx_packet_size = event.uart_event.size;
-                if (!g_status.protocol) {
+                if (!ctx->status.protocol) {
                     if (rx_packet_size == 2) {
-                        ESP_LOGD(TAG, "Received 2 bytes, using protocol V1");
-                        g_status.protocol = GDO_PROTOCOL_SEC_PLUS_V1;
+                        ESP_LOGD(ctx->tag, "Received 2 bytes, using protocol V1");
+                        ctx->status.protocol = GDO_PROTOCOL_SEC_PLUS_V1;
                     } else if (rx_packet_size == 20 || rx_packet_size == 19 || rx_pending) {
-                        ESP_LOGD(TAG, "Received %u bytes, using protocol V2", rx_packet_size);
-                        g_status.protocol = GDO_PROTOCOL_SEC_PLUS_V2;
+                        ESP_LOGD(ctx->tag, "Received %u bytes, using protocol V2", rx_packet_size);
+                        ctx->status.protocol = GDO_PROTOCOL_SEC_PLUS_V2;
                     } else {
-                        ESP_LOGD(TAG, "Received %u bytes, unknown protocol", rx_packet_size);
-                        uart_flush(g_config.uart_num);
+                        ESP_LOGD(ctx->tag, "Received %u bytes, unknown protocol", rx_packet_size);
+                        uart_flush(ctx->config.uart_num);
                     }
                 }
 
-                if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+                if (ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
                     if (!rx_pending) {
                         // got a packet without a break first?
-                        ESP_LOGI(TAG, "Unexpected data; received %u bytes, %s", rx_packet_size,
-                                 rx_packet_size >= GDO_PACKET_SIZE ? "processing" : "ignoring");
-                        if (rx_packet_size >= GDO_PACKET_SIZE) {
+                        ESP_LOGI(ctx->tag, "Unexpected data; received %u bytes, %s", rx_packet_size,
+                                 rx_packet_size >= GDO_PACKET_SIZE(ctx) ? "processing" : "ignoring");
+                        if (rx_packet_size >= GDO_PACKET_SIZE(ctx)) {
                             // If we have a usable packet then we should process it incase we just missed the break.
                             rx_pending++;
                         }
                     }
 
-                    if (rx_packet_size < GDO_PACKET_SIZE) {
-                        ESP_LOGW(TAG, "Ignoring RX packet size %u, pending: %u", rx_packet_size, rx_pending);
-                        uart_read_bytes(g_config.uart_num, rx_buffer, rx_packet_size, 0);
+                    if (rx_packet_size < GDO_PACKET_SIZE(ctx)) {
+                        ESP_LOGW(ctx->tag, "Ignoring RX packet size %u, pending: %u", rx_packet_size, rx_pending);
+                        uart_read_bytes(ctx->config.uart_num, rx_buffer, rx_packet_size, 0);
                         if (rx_pending) {
                             --rx_pending;
                         }
                         break;
                     }
 
-                    if (rx_packet_size > GDO_PACKET_SIZE) {
-                        ESP_LOGW(TAG, "Oversized packet received: %u bytes, messages pending: %u", rx_packet_size, rx_pending);
+                    if (rx_packet_size > GDO_PACKET_SIZE(ctx)) {
+                        ESP_LOGW(ctx->tag, "Oversized packet received: %u bytes, messages pending: %u", rx_packet_size, rx_pending);
                         // Sometimes the break is interperated as a 0 byte and added to the packet
                         // So lets just dump the first byte(s) until we have our packet size.
-                        while (rx_packet_size > GDO_PACKET_SIZE) {
-                            if (uart_read_bytes(g_config.uart_num, rx_buffer, 1, 0) < 0) {
-                                ESP_LOGI(TAG, "RX buffer read error, flushing");
-                                uart_flush(g_config.uart_num);
+                        while (rx_packet_size > GDO_PACKET_SIZE(ctx)) {
+                            if (uart_read_bytes(ctx->config.uart_num, rx_buffer, 1, 0) < 0) {
+                                ESP_LOGI(ctx->tag, "RX buffer read error, flushing");
+                                uart_flush(ctx->config.uart_num);
                                 rx_pending = 0;
                                 break;
                             }
@@ -1573,33 +1599,33 @@ static void gdo_main_task(void* arg) {
                     }
 
                     while(rx_pending) {
-                        if (uart_read_bytes(g_config.uart_num, rx_buffer, GDO_PACKET_SIZE, 0) == GDO_PACKET_SIZE) {
+                        if (uart_read_bytes(ctx->config.uart_num, rx_buffer, GDO_PACKET_SIZE(ctx), 0) == GDO_PACKET_SIZE(ctx)) {
                             // check for the GDO packet start (0x55 0x01 0x00)
                             if (memcmp(rx_buffer, "\x55\x01\x00", 3) != 0) {
-                                ESP_LOGE(TAG, "RX data signature error: 0x%02x%02x%02x", rx_buffer[0], rx_buffer[1], rx_buffer[2]);
+                                ESP_LOGE(ctx->tag, "RX data signature error: 0x%02x%02x%02x", rx_buffer[0], rx_buffer[1], rx_buffer[2]);
                                 rx_pending--;
                                 continue;
                             }
 
-                            print_buffer(g_status.protocol, rx_buffer, false);
-                            decode_packet(rx_buffer);
+                            print_buffer(ctx->status.protocol, rx_buffer, false);
+                            decode_packet(ctx, rx_buffer);
                         } else {
-                            ESP_LOGE(TAG, "RX buffer read error, %u pending messages.", rx_pending);
+                            ESP_LOGE(ctx->tag, "RX buffer read error, %u pending messages.", rx_pending);
                         }
                         --rx_pending;
                     }
-                } else if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-                    ESP_LOGV(TAG, "RX Secplus V1 data packet; %u bytes", rx_packet_size);
-                    int bytes_read = uart_read_bytes(g_config.uart_num, rx_buffer + rx_buf_index, rx_packet_size, 0);
+                } else if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+                    ESP_LOGV(ctx->tag, "RX Secplus V1 data packet; %u bytes", rx_packet_size);
+                    int bytes_read = uart_read_bytes(ctx->config.uart_num, rx_buffer + rx_buf_index, rx_packet_size, 0);
                     if (bytes_read < 0) {
-                        ESP_LOGE(TAG, "RX buffer read error");
+                        ESP_LOGE(ctx->tag, "RX buffer read error");
                         rx_buf_index = 0;
                         break;
                     }
 
                     rx_buf_index += bytes_read;
 
-                    if (rx_buf_index >= GDO_PACKET_SIZE) {
+                    if (rx_buf_index >= GDO_PACKET_SIZE(ctx)) {
                         uint8_t i = 0;
                         bool odd = rx_buf_index % 2 != 0;
                         if (odd) {
@@ -1615,8 +1641,8 @@ static void gdo_main_task(void* arg) {
                         for (; i < rx_buf_index; i += 2) {
                             pkt[0] = rx_buffer[i];
                             pkt[1] = rx_buffer[i + 1];
-                            print_buffer(g_status.protocol, pkt, false);
-                            decode_v1_packet(pkt);
+                            print_buffer(ctx->status.protocol, pkt, false);
+                            decode_v1_packet(ctx, pkt);
                         }
 
                         // if we decremented the buffer index then we need to move the last byte to the start
@@ -1632,72 +1658,72 @@ static void gdo_main_task(void* arg) {
                 break;
             }
             case UART_PARITY_ERR:
-                ESP_LOGD(TAG, "Parity error, check wiring?");
-                uart_flush_input(g_config.uart_num);
+                ESP_LOGD(ctx->tag, "Parity error, check wiring?");
+                uart_flush_input(ctx->config.uart_num);
                 rx_buf_index = 0;
                 break;
             case UART_BUFFER_FULL:
-                ESP_LOGE(TAG, "RX buffer full, flushing.");
-                uart_flush_input(g_config.uart_num);
-                xQueueReset(gdo_event_queue);
+                ESP_LOGE(ctx->tag, "RX buffer full, flushing.");
+                uart_flush_input(ctx->config.uart_num);
+                xQueueReset(ctx->event_queue);
                 rx_buf_index = 0;
                 break;
             case UART_FIFO_OVF:
-                ESP_LOGE(TAG, "RX FIFO overflow, flushing.");
-                uart_flush_input(g_config.uart_num);
+                ESP_LOGE(ctx->tag, "RX FIFO overflow, flushing.");
+                uart_flush_input(ctx->config.uart_num);
                 rx_buf_index = 0;
-                xQueueReset(gdo_event_queue);
+                xQueueReset(ctx->event_queue);
                 break;
             case GDO_EVENT_TX_PENDING: {
                 uint32_t now = esp_timer_get_time() / 1000;
-                if (now - last_tx_time < g_tx_delay_ms) {
-                    ESP_LOGD(TAG, "TX pending, waiting, %" PRIu32 "ms since last TX", now - last_tx_time);
-                    err = schedule_event(GDO_EVENT_TX_PENDING,(g_tx_delay_ms - (now - last_tx_time)) * 1000);
+                if (now - last_tx_time < ctx->tx_delay_ms) {
+                    ESP_LOGD(ctx->tag, "TX pending, waiting, %" PRIu32 "ms since last TX", now - last_tx_time);
+                    err = schedule_event(ctx, GDO_EVENT_TX_PENDING,(ctx->tx_delay_ms - (now - last_tx_time)) * 1000);
                     if (err != ESP_OK) {
-                        ESP_LOGE(TAG, "Failed to schedule TX pending event, %s", esp_err_to_name(err));
+                        ESP_LOGE(ctx->tag, "Failed to schedule TX pending event, %s", esp_err_to_name(err));
                     }
                     break;
                 }
 
-                if (rx_pending || gpio_get_level(g_config.uart_rx_pin)) {
+                if (rx_pending || gpio_get_level(ctx->config.uart_rx_pin)) {
                     // If not synced yet just delete the message as the sync loop will resend it
-                    if (!g_status.synced) {
-                        xQueueReceive(gdo_tx_queue, &tx_message, 0);
+                    if (!ctx->status.synced) {
+                        xQueueReceive(ctx->tx_queue, &tx_message, 0);
                         free(tx_message.packet);
                         break;
                     }
 
-                    ESP_LOGD(TAG, "Collision detected, requeuing command");
+                    ESP_LOGD(ctx->tag, "Collision detected, requeuing command");
                     // Wait 150ms for the collision to clear
-                    if (schedule_event(GDO_EVENT_TX_PENDING, 150 * 1000) != ESP_OK) {
-                        ESP_LOGE(TAG, "Failed to requeue command");
+                    if (schedule_event(ctx, GDO_EVENT_TX_PENDING, 150 * 1000) != ESP_OK) {
+                        ESP_LOGE(ctx->tag, "Failed to requeue command");
                     }
                     break;
                 }
 
                 err = ESP_OK;
-                if (xQueueReceive(gdo_tx_queue, &tx_message, 0) == pdTRUE) {
+                if (xQueueReceive(ctx->tx_queue, &tx_message, 0) == pdTRUE) {
                     if (now - tx_message.sent_ms > 3000) {
                         err = ESP_ERR_TIMEOUT;
                     } else {
                         uint8_t retry_count = 2;
                         do {
-                            err = transmit_packet(tx_message.packet);
+                            err = transmit_packet(ctx, tx_message.packet);
                         } while (err != ESP_OK && --retry_count);
                     }
 
                     free(tx_message.packet);
                 } else {
-                    ESP_LOGE(TAG, "TX queue empty, no message to send.");
+                    ESP_LOGE(ctx->tag, "TX queue empty, no message to send.");
                     err = ESP_ERR_INVALID_ARG;
                 }
 
                 if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to TX message: %s - %s", g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
+                    ESP_LOGE(ctx->tag, "Failed to TX message: %s - %s", ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
                              cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd), esp_err_to_name(err));
                     // TODO: send message to app about the failure
                 } else {
-                    ESP_LOGD(TAG, "Sent command: %s", g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
+                    ESP_LOGD(ctx->tag, "Sent command: %s", ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
                              cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
                     last_tx_time = esp_timer_get_time() / 1000;
                 }
@@ -1750,12 +1776,12 @@ static void gdo_main_task(void* arg) {
                 cb_event = GDO_CB_EVENT_CLOSE_DURATION_MEASUREMENT;
                 break;
             default:
-                ESP_LOGD(TAG, "Unhandled gdo event: %d", event.gdo_event);
+                ESP_LOGD(ctx->tag, "Unhandled gdo event: %d", event.gdo_event);
                 break;
             }
 
-            if (cb_event < GDO_CB_EVENT_MAX && g_event_callback) {
-                g_event_callback(&g_status, cb_event, g_user_cb_arg);
+            if (cb_event < GDO_CB_EVENT_MAX && ctx->event_callback) {
+                ctx->event_callback(&ctx->status, cb_event, ctx->user_cb_arg);
             }
         }
     }
@@ -1765,105 +1791,102 @@ static void gdo_main_task(void* arg) {
 
 /******************************* STATUS FUNCTIONS ************************************/
 
-static void update_door_state(const gdo_door_state_t door_state) {
-    static int64_t start_opening;
-    static int64_t start_closing;
-
-    if (door_state == g_status.door) {
+static void update_door_state(gdo_ctx_t *ctx, const gdo_door_state_t door_state) {
+    if (door_state == ctx->status.door) {
         return;
     }
 
-    ESP_LOGD(TAG, "Door state: %s", gdo_door_state_str[door_state]);
+    ESP_LOGD(ctx->tag, "Door state: %s", gdo_door_state_str[door_state]);
 
-    if (!g_status.open_ms) {
-        if (door_state == GDO_DOOR_STATE_OPENING && g_status.door == GDO_DOOR_STATE_CLOSED) {
-            start_opening = esp_timer_get_time();
+    if (!ctx->status.open_ms) {
+        if (door_state == GDO_DOOR_STATE_OPENING && ctx->status.door == GDO_DOOR_STATE_CLOSED) {
+            ctx->door_start_opening = esp_timer_get_time();
         }
-        if (door_state == GDO_DOOR_STATE_OPEN && g_status.door == GDO_DOOR_STATE_OPENING && start_opening != 0) {
-            g_status.open_ms = (uint16_t)((esp_timer_get_time() - start_opening) / 1000ULL);
-            ESP_LOGV(TAG, "Open time: %u", g_status.open_ms);
-            queue_event((gdo_event_t){GDO_EVENT_DOOR_OPEN_DURATION_MEASUREMENT});
+        if (door_state == GDO_DOOR_STATE_OPEN && ctx->status.door == GDO_DOOR_STATE_OPENING && ctx->door_start_opening != 0) {
+            ctx->status.open_ms = (uint16_t)((esp_timer_get_time() - ctx->door_start_opening) / 1000ULL);
+            ESP_LOGV(ctx->tag, "Open time: %u", ctx->status.open_ms);
+            queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_OPEN_DURATION_MEASUREMENT});
         }
         if (door_state == GDO_DOOR_STATE_STOPPED) {
-            start_opening = -1;
+            ctx->door_start_opening = -1;
         }
     }
 
-    if (!g_status.close_ms) {
-        if (door_state == GDO_DOOR_STATE_CLOSING && g_status.door == GDO_DOOR_STATE_OPEN) {
-            start_closing = esp_timer_get_time();
+    if (!ctx->status.close_ms) {
+        if (door_state == GDO_DOOR_STATE_CLOSING && ctx->status.door == GDO_DOOR_STATE_OPEN) {
+            ctx->door_start_closing = esp_timer_get_time();
         }
-        if (door_state == GDO_DOOR_STATE_CLOSED && g_status.door == GDO_DOOR_STATE_CLOSING && start_closing != 0) {
-            g_status.close_ms = (uint16_t)((esp_timer_get_time() - start_closing) / 1000ULL);
-            ESP_LOGV(TAG, "Close time: %u", g_status.close_ms);
-            queue_event((gdo_event_t){GDO_EVENT_DOOR_CLOSE_DURATION_MEASUREMENT});
+        if (door_state == GDO_DOOR_STATE_CLOSED && ctx->status.door == GDO_DOOR_STATE_CLOSING && ctx->door_start_closing != 0) {
+            ctx->status.close_ms = (uint16_t)((esp_timer_get_time() - ctx->door_start_closing) / 1000ULL);
+            ESP_LOGV(ctx->tag, "Close time: %u", ctx->status.close_ms);
+            queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_CLOSE_DURATION_MEASUREMENT});
         }
         if (door_state == GDO_DOOR_STATE_STOPPED) {
-            start_closing = -1;
+            ctx->door_start_closing = -1;
         }
     }
 
     if (door_state == GDO_DOOR_STATE_OPENING || door_state == GDO_DOOR_STATE_CLOSING) {
-        if (g_status.door_position >= 0 && g_status.close_ms > 0 && g_status.open_ms > 0) {
-            g_door_start_moving_ms = (uint32_t)(esp_timer_get_time() / 1000);
-            if (esp_timer_start_periodic(door_position_sync_timer, 500 * 1000) != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to start door position sync timer");
+        if (ctx->status.door_position >= 0 && ctx->status.close_ms > 0 && ctx->status.open_ms > 0) {
+            ctx->door_start_moving_ms = (uint32_t)(esp_timer_get_time() / 1000);
+            if (esp_timer_start_periodic(ctx->door_position_sync_timer, 500 * 1000) != ESP_OK) {
+                ESP_LOGE(ctx->tag, "Failed to start door position sync timer");
             }
         }
 
-        if (door_state == GDO_DOOR_STATE_OPENING && g_status.door_target >= g_status.door_position) {
-            g_status.door_target = 0;
-        } else if (door_state == GDO_DOOR_STATE_CLOSING && g_status.door_target <= g_status.door_position) {
-            g_status.door_target = 10000;
+        if (door_state == GDO_DOOR_STATE_OPENING && ctx->status.door_target >= ctx->status.door_position) {
+            ctx->status.door_target = 0;
+        } else if (door_state == GDO_DOOR_STATE_CLOSING && ctx->status.door_target <= ctx->status.door_position) {
+            ctx->status.door_target = 10000;
         }
 
-        g_status.last_move_direction = door_state;
+        ctx->status.last_move_direction = door_state;
     } else {
-        esp_timer_stop(door_position_sync_timer);
+        esp_timer_stop(ctx->door_position_sync_timer);
 
         if (door_state == GDO_DOOR_STATE_STOPPED) {
-            if (g_status.door_position < 0) {
-                ESP_LOGW(TAG, "Unknown door position");
+            if (ctx->status.door_position < 0) {
+                ESP_LOGW(ctx->tag, "Unknown door position");
             }
         } else if (door_state == GDO_DOOR_STATE_OPEN) {
-            g_status.door_position = 0;
+            ctx->status.door_position = 0;
         } else if (door_state == GDO_DOOR_STATE_CLOSED) {
-            g_status.door_position = 10000;
-            if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
-                get_openings();
+            ctx->status.door_position = 10000;
+            if (ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+                get_openings(ctx);
             }
         } else {
-            ESP_LOGE(TAG, "Unknown door state: %d", door_state);
-            get_status();
+            ESP_LOGE(ctx->tag, "Unknown door state: %d", door_state);
+            get_status(ctx);
             return;
         }
 
-        g_door_start_moving_ms = 0;
-        g_status.motor = GDO_MOTOR_STATE_OFF;
-        g_status.door_target = g_status.door_position;
+        ctx->door_start_moving_ms = 0;
+        ctx->status.motor = GDO_MOTOR_STATE_OFF;
+        ctx->status.door_target = ctx->status.door_position;
     }
 
-    if (g_status.door == GDO_DOOR_STATE_UNKNOWN &&
-        g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1 &&
-        gdo_sync_task_handle) {
-        xTaskNotifyGive(gdo_sync_task_handle);
+    if (ctx->status.door == GDO_DOOR_STATE_UNKNOWN &&
+        ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1 &&
+        ctx->sync_task_handle) {
+        xTaskNotifyGive(ctx->sync_task_handle);
     }
 
-    g_status.door = door_state;
-    queue_event((gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
+    ctx->status.door = door_state;
+    queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
 }
 
 /**
  * @brief Gets the total number of paired devices with the GDO for the specified type.
  * @param type The type of paired devices to get the total for.
 */
-static void get_paired_devices(gdo_paired_device_type_t type) {
+static void get_paired_devices(gdo_ctx_t *ctx, gdo_paired_device_type_t type) {
     if (type >= GDO_PAIRED_DEVICE_TYPE_MAX) {
-        ESP_LOGE(TAG, "Invalid paired device type");
+        ESP_LOGE(ctx->tag, "Invalid paired device type");
         return;
     }
 
-    queue_command(GDO_CMD_GET_PAIRED_DEVICES, type, 0, 0);
+    queue_command(ctx, GDO_CMD_GET_PAIRED_DEVICES, type, 0, 0);
 }
 
 /************************************ INLINE UTILITIES **********************************/
@@ -1871,15 +1894,15 @@ static void get_paired_devices(gdo_paired_device_type_t type) {
 /**
  * @brief Gets the current status of the GDO.
 */
-inline static esp_err_t get_status() {
-    return queue_command(GDO_CMD_GET_STATUS, 0, 0, 0);
+inline static esp_err_t get_status(gdo_ctx_t *ctx) {
+    return queue_command(ctx, GDO_CMD_GET_STATUS, 0, 0, 0);
 }
 
 /**
  * @brief Gets the current total openings of the GDO.
 */
-inline static esp_err_t get_openings() {
-    return queue_command(GDO_CMD_GET_OPENINGS,0, 0, 0);
+inline static esp_err_t get_openings(gdo_ctx_t *ctx) {
+    return queue_command(ctx, GDO_CMD_GET_OPENINGS,0, 0, 0);
 }
 
 /**
@@ -1887,15 +1910,15 @@ inline static esp_err_t get_openings() {
  * @param action The action to send to the GDO.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-inline static esp_err_t send_door_action(gdo_door_action_t action) {
+inline static esp_err_t send_door_action(gdo_ctx_t *ctx, gdo_door_action_t action) {
     esp_err_t err = ESP_OK;
-    if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_DOOR_PRESS);
+    if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
+        return gdo_v1_toggle_cmd(ctx, V1_CMD_TOGGLE_DOOR_PRESS);
     } else {
-        err = queue_command(GDO_CMD_DOOR_ACTION, action, 1, 1);
+        err = queue_command(ctx, GDO_CMD_DOOR_ACTION, action, 1, 1);
         if (err == ESP_OK) {
-            --g_status.rolling_code; // only increment after the second command
-            err = queue_command(GDO_CMD_DOOR_ACTION, action, 0, 1);
+            --ctx->status.rolling_code; // only increment after the second command
+            err = queue_command(ctx, GDO_CMD_DOOR_ACTION, action, 0, 1);
         }
     }
 
@@ -1906,43 +1929,43 @@ inline static esp_err_t send_door_action(gdo_door_action_t action) {
  * @brief Updates the local light state and queues an event if it has changed.
  * @param light_state The new light state to update to.
 */
-inline static void update_light_state(gdo_light_state_t light_state) {
-    if (light_state == g_status.light) {
+inline static void update_light_state(gdo_ctx_t *ctx, gdo_light_state_t light_state) {
+    if (light_state == ctx->status.light) {
         return;
     }
 
-    ESP_LOGD(TAG, "Light state: %s", gdo_light_state_str[light_state]);
-    g_status.light = light_state;
-    queue_event((gdo_event_t){GDO_EVENT_LIGHT_UPDATE});
+    ESP_LOGD(ctx->tag, "Light state: %s", gdo_light_state_str[light_state]);
+    ctx->status.light = light_state;
+    queue_event(ctx, (gdo_event_t){GDO_EVENT_LIGHT_UPDATE});
 }
 
 /**
  * @brief Updates the local lock state and queues an event if it has changed.
  * @param lock_state The new lock state to update to.
 */
-inline static void update_lock_state(gdo_lock_state_t lock_state) {
-    if (lock_state == g_status.lock) {
+inline static void update_lock_state(gdo_ctx_t *ctx, gdo_lock_state_t lock_state) {
+    if (lock_state == ctx->status.lock) {
         return;
     }
 
-    ESP_LOGD(TAG, "Lock state: %s", gdo_lock_state_str[lock_state]);
-    g_status.lock = lock_state;
-    queue_event((gdo_event_t){GDO_EVENT_LOCK_UPDATE});
+    ESP_LOGD(ctx->tag, "Lock state: %s", gdo_lock_state_str[lock_state]);
+    ctx->status.lock = lock_state;
+    queue_event(ctx, (gdo_event_t){GDO_EVENT_LOCK_UPDATE});
 }
 
 /**
  * @brief Updates the local obstruction state and queues an event if it has changed.
  * @param obstruction_state The new obstruction state to update to.
 */
-inline static void update_obstruction_state(gdo_obstruction_state_t obstruction_state) {
-    if (obstruction_state == g_status.obstruction) {
+inline static void update_obstruction_state(gdo_ctx_t *ctx, gdo_obstruction_state_t obstruction_state) {
+    if (obstruction_state == ctx->status.obstruction) {
         return;
     }
 
-    ESP_LOGD(TAG, "Obstruction state: %s", gdo_obstruction_state_str[obstruction_state]);
-    if (obstruction_state != g_status.obstruction) {
-        g_status.obstruction = obstruction_state;
-        queue_event((gdo_event_t){GDO_EVENT_OBST});
+    ESP_LOGD(ctx->tag, "Obstruction state: %s", gdo_obstruction_state_str[obstruction_state]);
+    if (obstruction_state != ctx->status.obstruction) {
+        ctx->status.obstruction = obstruction_state;
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_OBST});
     }
 }
 
@@ -1951,16 +1974,16 @@ inline static void update_obstruction_state(gdo_obstruction_state_t obstruction_
  * Also gets the total paired devices if the learn state changed to inactive to check for new paired devices.
  * @param learn_state The new learn state to update to.
 */
-inline static void update_learn_state(gdo_learn_state_t learn_state) {
-    if (learn_state == g_status.learn) {
+inline static void update_learn_state(gdo_ctx_t *ctx, gdo_learn_state_t learn_state) {
+    if (learn_state == ctx->status.learn) {
         return;
     }
 
-    ESP_LOGD(TAG, "Learn state: %s", gdo_learn_state_str[learn_state]);
-    g_status.learn = learn_state;
-    queue_event((gdo_event_t){GDO_EVENT_LEARN_UPDATE});
-    if (learn_state == GDO_LEARN_STATE_INACTIVE && g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
-        get_paired_devices(GDO_PAIRED_DEVICE_TYPE_ALL);
+    ESP_LOGD(ctx->tag, "Learn state: %s", gdo_learn_state_str[learn_state]);
+    ctx->status.learn = learn_state;
+    queue_event(ctx, (gdo_event_t){GDO_EVENT_LEARN_UPDATE});
+    if (learn_state == GDO_LEARN_STATE_INACTIVE && ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+        get_paired_devices(ctx, GDO_PAIRED_DEVICE_TYPE_ALL);
     }
 }
 
@@ -1968,8 +1991,8 @@ inline static void update_learn_state(gdo_learn_state_t learn_state) {
  * @brief Handles the light state when it was changed by a command from the GDO.
  * @param light_action The action the GDO sent to change the light state.
 */
-inline static void handle_light_action(gdo_light_action_t light_action) {
-    gdo_light_state_t light_state = g_status.light;
+inline static void handle_light_action(gdo_ctx_t *ctx, gdo_light_action_t light_action) {
+    gdo_light_state_t light_state = ctx->status.light;
     switch(light_action) {
     case GDO_LIGHT_ACTION_OFF:
         light_state = GDO_LIGHT_STATE_OFF;
@@ -1987,15 +2010,15 @@ inline static void handle_light_action(gdo_light_action_t light_action) {
         break;
     }
 
-    update_light_state(light_state);
+    update_light_state(ctx, light_state);
 }
 
 /**
  * @brief Handles the lock state when it was changed by a command from the GDO.
  * @param lock_action The action the GDO sent to change the lock state.
 */
-inline static void handle_lock_action(gdo_lock_action_t lock_action) {
-    gdo_lock_state_t lock_state = g_status.lock;
+inline static void handle_lock_action(gdo_ctx_t *ctx, gdo_lock_action_t lock_action) {
+    gdo_lock_state_t lock_state = ctx->status.lock;
     switch(lock_action) {
     case GDO_LOCK_ACTION_LOCK:
         lock_state = GDO_LOCK_STATE_LOCKED;
@@ -2013,18 +2036,18 @@ inline static void handle_lock_action(gdo_lock_action_t lock_action) {
         break;
     }
 
-    update_lock_state(lock_state);
+    update_lock_state(ctx, lock_state);
 }
 
 /**
  * @brief Updates the local motor state and queues an event if it has changed.
  * @param motor_state The new motor state to update to.
 */
-inline static void update_motor_state(gdo_motor_state_t motor_state) {
-    ESP_LOGD(TAG, "Motor state: %s", gdo_motor_state_str[motor_state]);
-    if (motor_state != g_status.motor) {
-        g_status.motor = motor_state;
-        queue_event((gdo_event_t){GDO_EVENT_MOTOR_UPDATE});
+inline static void update_motor_state(gdo_ctx_t *ctx, gdo_motor_state_t motor_state) {
+    ESP_LOGD(ctx->tag, "Motor state: %s", gdo_motor_state_str[motor_state]);
+    if (motor_state != ctx->status.motor) {
+        ctx->status.motor = motor_state;
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_MOTOR_UPDATE});
     }
 }
 
@@ -2032,15 +2055,15 @@ inline static void update_motor_state(gdo_motor_state_t motor_state) {
  * @brief Updates the local button state and queues an event if it has changed.
  * @param button_state The new button state to update to.
 */
-inline static void update_button_state(gdo_button_state_t button_state) {
-    ESP_LOGD(TAG, "Button state: %s", gdo_button_state_str[button_state]);
+inline static void update_button_state(gdo_ctx_t *ctx, gdo_button_state_t button_state) {
+    ESP_LOGD(ctx->tag, "Button state: %s", gdo_button_state_str[button_state]);
     if (button_state == GDO_BUTTON_STATE_RELEASED) {
-        get_status();
+        get_status(ctx);
     }
 
-    if (button_state != g_status.button) {
-        g_status.button = button_state;
-        queue_event((gdo_event_t){GDO_EVENT_BUTTON_UPDATE});
+    if (button_state != ctx->status.button) {
+        ctx->status.button = button_state;
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_BUTTON_UPDATE});
     }
 }
 
@@ -2049,20 +2072,20 @@ inline static void update_button_state(gdo_button_state_t button_state) {
  * Also starts a timer to clear the motion state if not reset.
  * @param motion_state The new motion state to update to.
 */
-inline static void update_motion_state(gdo_motion_state_t motion_state) {
-    ESP_LOGD(TAG, "Motion state: %s", gdo_motion_state_str[motion_state]);
+inline static void update_motion_state(gdo_ctx_t *ctx, gdo_motion_state_t motion_state) {
+    ESP_LOGD(ctx->tag, "Motion state: %s", gdo_motion_state_str[motion_state]);
     if (motion_state == GDO_MOTION_STATE_DETECTED) {
-        esp_timer_stop(motion_detect_timer);
-        esp_timer_start_once(motion_detect_timer, 3000 * 1000);
+        esp_timer_stop(ctx->motion_detect_timer);
+        esp_timer_start_once(ctx->motion_detect_timer, 3000 * 1000);
     }
 
-    if (g_status.motion != motion_state) {
-        g_status.motion = motion_state;
-        queue_event((gdo_event_t){GDO_EVENT_MOTION_UPDATE});
+    if (ctx->status.motion != motion_state) {
+        ctx->status.motion = motion_state;
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_MOTION_UPDATE});
     }
 
-    if (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
-        get_status();
+    if (ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+        get_status(ctx);
     }
 }
 
@@ -2071,12 +2094,12 @@ inline static void update_motion_state(gdo_motion_state_t motion_state) {
  * @param flag The flag from the GDO to indicate if the openings count is from our request.
  * @param count The new openings count to update to.
 */
-inline static void update_openings(uint8_t flag, uint16_t count) {
-    ESP_LOGD(TAG, "Openings: %u", count);
-    if (flag == 0 || g_status.openings != 0) {
-        if (g_status.openings != count) {
-            g_status.openings = count;
-            queue_event((gdo_event_t){GDO_EVENT_OPENINGS_UPDATE});
+inline static void update_openings(gdo_ctx_t *ctx, uint8_t flag, uint16_t count) {
+    ESP_LOGD(ctx->tag, "Openings: %u", count);
+    if (flag == 0 || ctx->status.openings != 0) {
+        if (ctx->status.openings != count) {
+            ctx->status.openings = count;
+            queue_event(ctx, (gdo_event_t){GDO_EVENT_OPENINGS_UPDATE});
         }
     }
     // Ignoring openings, not from our request
@@ -2086,11 +2109,11 @@ inline static void update_openings(uint8_t flag, uint16_t count) {
  * @brief Updates the local TTC and queues an event if it has changed.
  * @param ttc The new TTC to update to.
 */
-inline static void update_ttc(uint16_t ttc) {
-    ESP_LOGD(TAG, "TTC: %u", ttc);
-    if (g_status.ttc_seconds != ttc) {
-        g_status.ttc_seconds = ttc;
-        queue_event((gdo_event_t){GDO_EVENT_TTC_UPDATE});
+inline static void update_ttc(gdo_ctx_t *ctx, uint16_t ttc) {
+    ESP_LOGD(ctx->tag, "TTC: %u", ttc);
+    if (ctx->status.ttc_seconds != ttc) {
+        ctx->status.ttc_seconds = ttc;
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_TTC_UPDATE});
     }
 }
 
@@ -2098,28 +2121,28 @@ inline static void update_ttc(uint16_t ttc) {
  * @brief Updates the local paired devices count and queues an event if it has changed.
  * @param type The type of paired devices to update.
 */
-inline static void update_paired_devices(gdo_paired_device_type_t type, uint8_t count) {
-    ESP_LOGD(TAG, "Paired devices: %u", count);
+inline static void update_paired_devices(gdo_ctx_t *ctx, gdo_paired_device_type_t type, uint8_t count) {
+    ESP_LOGD(ctx->tag, "Paired devices: %u", count);
     bool changed = false;
-    if (type == GDO_PAIRED_DEVICE_TYPE_ALL && g_status.paired_devices.total_all != count) {
+    if (type == GDO_PAIRED_DEVICE_TYPE_ALL && ctx->status.paired_devices.total_all != count) {
         changed = true;
-        g_status.paired_devices.total_all = count;
-    } else if (type == GDO_PAIRED_DEVICE_TYPE_REMOTE && g_status.paired_devices.total_remotes != count) {
+        ctx->status.paired_devices.total_all = count;
+    } else if (type == GDO_PAIRED_DEVICE_TYPE_REMOTE && ctx->status.paired_devices.total_remotes != count) {
         changed = true;
-        g_status.paired_devices.total_remotes = count;
-    } else if (type == GDO_PAIRED_DEVICE_TYPE_KEYPAD && g_status.paired_devices.total_keypads != count) {
+        ctx->status.paired_devices.total_remotes = count;
+    } else if (type == GDO_PAIRED_DEVICE_TYPE_KEYPAD && ctx->status.paired_devices.total_keypads != count) {
         changed = true;
-        g_status.paired_devices.total_keypads = count;
-    } else if (type == GDO_PAIRED_DEVICE_TYPE_WALL_CONTROL && g_status.paired_devices.total_wall_controls != count) {
+        ctx->status.paired_devices.total_keypads = count;
+    } else if (type == GDO_PAIRED_DEVICE_TYPE_WALL_CONTROL && ctx->status.paired_devices.total_wall_controls != count) {
         changed = true;
-        g_status.paired_devices.total_wall_controls = count;
-    } else if (type == GDO_PAIRED_DEVICE_TYPE_ACCESSORY && g_status.paired_devices.total_accessories != count) {
+        ctx->status.paired_devices.total_wall_controls = count;
+    } else if (type == GDO_PAIRED_DEVICE_TYPE_ACCESSORY && ctx->status.paired_devices.total_accessories != count) {
         changed = true;
-        g_status.paired_devices.total_accessories = count;
+        ctx->status.paired_devices.total_accessories = count;
     }
 
-    if (g_status.synced && changed) {
-        queue_event((gdo_event_t){GDO_EVENT_PAIRED_DEVICES_UPDATE});
+    if (ctx->status.synced && changed) {
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_PAIRED_DEVICES_UPDATE});
     }
 }
 
@@ -2127,11 +2150,11 @@ inline static void update_paired_devices(gdo_paired_device_type_t type, uint8_t 
  * @brief Updates the local battery state and queues an event if it has changed.
  * @param battery_state The new battery state to update to.
 */
-inline static void update_battery_state(gdo_battery_state_t battery_state) {
-    ESP_LOGD(TAG, "Battery state: %s", gdo_battery_state_str[battery_state]);
-    if (battery_state != g_status.battery) {
-        g_status.battery = battery_state;
-        queue_event((gdo_event_t){GDO_EVENT_BATTERY_UPDATE});
+inline static void update_battery_state(gdo_ctx_t *ctx, gdo_battery_state_t battery_state) {
+    ESP_LOGD(ctx->tag, "Battery state: %s", gdo_battery_state_str[battery_state]);
+    if (battery_state != ctx->status.battery) {
+        ctx->status.battery = battery_state;
+        queue_event(ctx, (gdo_event_t){GDO_EVENT_BATTERY_UPDATE});
     }
 }
 
@@ -2141,14 +2164,14 @@ inline static void update_battery_state(gdo_battery_state_t battery_state) {
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the gdo event queue hasn't been created yet,
  * ESP_ERR_NO_MEM if the queue is full.
 */
-inline static esp_err_t queue_event(gdo_event_t event) {
-    if (!gdo_event_queue) {
-        ESP_LOGE(TAG, "Event Queue not created!");
+inline static esp_err_t queue_event(gdo_ctx_t *ctx, gdo_event_t event) {
+    if (!ctx->event_queue) {
+        ESP_LOGE(ctx->tag, "Event Queue not created!");
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (xQueueSend(gdo_event_queue, &event, 0) == pdFALSE) {
-        ESP_LOGE(TAG, "Event Queue Full!");
+    if (xQueueSend(ctx->event_queue, &event, 0) == pdFALSE) {
+        ESP_LOGE(ctx->tag, "Event Queue Full!");
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

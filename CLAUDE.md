@@ -33,16 +33,18 @@ Public surface is [include/gdo.h](include/gdo.h); internals shared between `gdo.
 
 ### Runtime model
 
-The driver runs as two FreeRTOS tasks plus several ESP timers, communicating through two queues:
+The driver supports **multiple concurrent instances** — one per UART port. All per-connection state lives in a heap-allocated `gdo_ctx_t` struct (defined in [gdo_priv.h](gdo_priv.h)); `gdo_init()` allocates one and returns an opaque `gdo_handle_t`, which every other API function takes as its first argument. A pointer to the context (`ctx`) is threaded through every internal function, task, timer callback, and ISR (passed as the FreeRTOS/timer/ISR `arg`, or `args->ctx` for scheduled command/event timers). There are no file-static per-connection globals; the only file-scope statics are tuning constants and the `TAG` fallback used by the stateless helpers in `gdo_utils.c`.
 
-- **`gdo_event_queue`** — fed by both the UART driver (raw `uart_event_t`) and our own `gdo_event_t` enum values posted from ISRs/timers/API calls. Drained by `gdo_main_task`, which decodes incoming packets, runs the state machine, and fires the user's `gdo_event_callback_t`.
-- **`gdo_tx_queue`** — outbound `gdo_tx_message_t` packets. `gdo_main_task` pulls from this queue and writes to UART, respecting `g_tx_delay_ms` (min interval between commands).
-- **`gdo_main_task`** ([gdo.c:1434](gdo.c#L1434)) — the long-lived event loop.
-- **`gdo_sync_task`** ([gdo.c:823](gdo.c#L823)) — short-lived; auto-detects the opener's protocol on startup, then deletes itself. See "Protocol detection" below.
+Each instance runs two FreeRTOS tasks plus several ESP timers, communicating through two queues (all fields of its `gdo_ctx_t`):
 
-All shared state lives in the file-static `g_status` struct ([gdo.c:67](gdo.c#L67)), protected by the `gdo_spinlock` portMUX. `gdo_get_status()` snapshots it under the spinlock; direct readers inside `gdo.c` generally do not lock individual fields, so when adding fields think about whether the existing critical section in `gdo_get_status` is enough.
+- **`ctx->event_queue`** — fed by both the UART driver (raw `uart_event_t`) and our own `gdo_event_t` enum values posted from ISRs/timers/API calls. Drained by `gdo_main_task`, which decodes incoming packets, runs the state machine, and fires the user's `gdo_event_callback_t`.
+- **`ctx->tx_queue`** — outbound `gdo_tx_message_t` packets. `gdo_main_task` pulls from this queue and writes to UART, respecting `ctx->tx_delay_ms` (min interval between commands).
+- **`gdo_main_task`** — the long-lived event loop; receives `ctx` as its task arg.
+- **`gdo_sync_task`** — short-lived; auto-detects the opener's protocol on startup, then deletes itself. See "Protocol detection" below.
 
-The `gdo_tx_queue` handle doubles as the "is initialized" flag (see `gdo_init` / `gdo_deinit` / `gdo_start`). `gdo_main_task_handle` doubles as the "is started" flag. Preserve these proxy checks if you refactor lifecycle.
+`ctx->status` is protected by the per-instance `ctx->spinlock` portMUX. `gdo_get_status()` snapshots it under the spinlock; direct readers/writers inside `gdo.c` generally do not lock individual fields, so when adding fields think about whether the existing critical section in `gdo_get_status` is enough.
+
+The `gdo_handle_t` (i.e. `ctx`) being non-NULL is the "is initialized" flag; within a live instance `ctx->tx_queue` and `ctx->main_task_handle` are used as secondary "initialized"/"started" proxies (see `gdo_start` / `gdo_sync`). `gdo_deinit()` tears down the tasks/timers/queues, removes the obstruction ISR handler, and frees the context.
 
 ### Protocol detection (Security+ v1 vs v2)
 
@@ -52,9 +54,9 @@ The `gdo_tx_queue` handle doubles as the "is initialized" flag (see `gdo_init` /
 3. If silent → emulate a V1 panel by polling at 250 ms.
 4. If the opener still doesn't respond → switch to 9600 baud, no parity (`GDO_PROTOCOL_SEC_PLUS_V2`) and run the v2 sync handshake (`GET_STATUS` → `GET_OPENINGS` → `GET_PAIRED_DEVICES`).
 
-Callers can short-circuit this by calling `gdo_set_protocol()` before `gdo_start()` (sets `g_protocol_forced`). For Sec+ v2 they should also call `gdo_set_client_id()` and `gdo_set_rolling_code()` from persisted storage before `gdo_start()` — otherwise the rolling code starts at 0 and the opener will reject commands.
+Callers can short-circuit this by calling `gdo_set_protocol()` before `gdo_start()` (sets `ctx->protocol_forced`). For Sec+ v2 they should also call `gdo_set_client_id()` and `gdo_set_rolling_code()` from persisted storage before `gdo_start()` — otherwise the rolling code starts at 0 and the opener will reject commands.
 
-Packet sizing is protocol-dependent: `GDO_PACKET_SIZE` ([gdo_priv.h:30](gdo_priv.h#L30)) returns 19 for v2, 2 for v1.
+Packet sizing is protocol-dependent: `GDO_PACKET_SIZE(ctx)` ([gdo_priv.h](gdo_priv.h)) returns 19 for v2, 2 for v1.
 
 ### Obstruction sensing (two paths)
 

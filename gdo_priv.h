@@ -23,13 +23,18 @@ extern "C" {
 #endif // __cplusplus
 
 #include <esp_timer.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
 #include "gdo.h"
 #include "esp_log.h"
 
 #define RX_BUFFER_SIZE 160
-#define GDO_PACKET_SIZE ((g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) ? 19UL : 2UL)
+#define GDO_PACKET_SIZE(ctx) (((ctx)->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) ? 19UL : 2UL)
 
-static const char *TAG = "gdolib";
+/* Fallback log tag used by the stateless helpers in gdo_utils.c. gdo.c logs
+ * against the per-instance ctx->tag (which embeds the UART port number). */
+static const char *TAG __attribute__((unused)) = "gdolib";
 
 typedef enum {
     GDO_CMD_UNKNOWN = 0x000,
@@ -130,6 +135,11 @@ typedef struct {
     uint8_t count;
 } gdo_obstruction_stats_t;
 
+/* Forward declaration; full definition below. Scheduled-command/event timers
+ * carry a back-pointer to the owning instance so their callbacks can operate on
+ * the right context. */
+struct gdo_ctx;
+
 typedef struct {
     gdo_command_t cmd;
     uint32_t sent_ms;
@@ -137,6 +147,7 @@ typedef struct {
 } gdo_tx_message_t;
 
 typedef struct {
+    struct gdo_ctx *ctx;
     uint32_t cmd;
     bool door_cmd;
     uint8_t nibble;
@@ -146,6 +157,7 @@ typedef struct {
 } gdo_sched_cmd_args_t;
 
 typedef struct {
+    struct gdo_ctx *ctx;
     gdo_event_type_t event;
     esp_timer_handle_t timer;
 } gdo_sched_evt_args_t;
@@ -154,6 +166,41 @@ typedef union {
     gdo_event_type_t gdo_event;
     uart_event_t uart_event;
 } gdo_event_t;
+
+/**
+ * @brief Per-connection driver context.
+ * @details Every piece of state that used to be a file-static global in gdo.c
+ * lives here so multiple garage door openers (one per UART port) can be driven
+ * concurrently. A pointer to this struct is the public gdo_handle_t and is
+ * threaded through every internal function, task, timer and ISR.
+ */
+struct gdo_ctx {
+    gdo_status_t status;
+    gdo_config_t config;
+    gdo_event_callback_t event_callback;
+    void *user_cb_arg;
+    bool protocol_forced;
+    uint32_t door_start_moving_ms;
+    uint32_t tx_delay_ms;
+    TaskHandle_t main_task_handle;
+    TaskHandle_t sync_task_handle;
+    QueueHandle_t tx_queue;
+    QueueHandle_t event_queue;
+    esp_timer_handle_t motion_detect_timer;
+    esp_timer_handle_t door_position_sync_timer;
+    esp_timer_handle_t obst_timer;
+    gdo_obstruction_stats_t obst_stats;
+    portMUX_TYPE spinlock;
+    char tag[16]; // per-instance log tag, e.g. "gdolib-1" (UART port number)
+
+    /* State that previously lived in function-static variables; per-instance. */
+    int64_t door_start_opening;
+    int64_t door_start_closing;
+    uint32_t last_obstruction_time;
+    bool obst_clear_from_status;
+    uint8_t v1_status_index;
+};
+typedef struct gdo_ctx gdo_ctx_t;
 
 const char* cmd_to_string(gdo_command_t cmd);
 const char* v1_cmd_to_string(gdo_v1_command_t cmd);

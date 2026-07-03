@@ -172,126 +172,153 @@ typedef struct {
 typedef void (*gdo_event_callback_t)(const gdo_status_t *status, gdo_cb_event_t event, void *user_arg);
 
 /**
- * @brief Initializes the GDO driver.
- * @param config The configuration for the GDO driver.
- * @return ESP_OK on success, ESP_ERR_NO_MEM if task creation fails, ESP_ERR_INVALID_STATE if the driver is not initialized.
-*/
-esp_err_t gdo_init(const gdo_config_t *config);
+ * @brief Opaque handle to a single GDO connection (one per UART port).
+ * @details Obtained from gdo_init() and passed to every other API function.
+ * Multiple handles may be created and driven concurrently, one per UART port.
+ */
+typedef struct gdo_ctx *gdo_handle_t;
 
 /**
- * @brief Stops and deletes the GDO driver and resets all state values to defaults.
+ * @brief Initializes a GDO driver instance.
+ * @param config The configuration for the GDO driver.
+ * @param handle Output; receives the handle for the newly created instance on success.
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the config/handle is invalid,
+ * ESP_ERR_NO_MEM if memory allocation fails.
+*/
+esp_err_t gdo_init(const gdo_config_t *config, gdo_handle_t *handle);
+
+/**
+ * @brief Stops and deletes the GDO driver instance and frees its resources.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the driver is not initialized.
 */
-esp_err_t gdo_deinit(void);
+esp_err_t gdo_deinit(gdo_handle_t handle);
 
 /**
  * @brief Starts the GDO driver and the UART.
+ * @param handle The GDO instance handle.
  * @param event_callback The callback function to be called when an event occurs.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if task creation fails, other non-zero errors.
 */
-esp_err_t gdo_start(gdo_event_callback_t event_callback, void *user_arg);
+esp_err_t gdo_start(gdo_handle_t handle, gdo_event_callback_t event_callback, void *user_arg);
 
 /**
  * @brief Gets the current status of the GDO.
+ * @param handle The GDO instance handle.
  * @param status a pointer to the status structure to be filled.
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if status is NULL.
  * @note This function is perfomred in a critical section and should be called with caution.
 */
-esp_err_t gdo_get_status(gdo_status_t *status);
+esp_err_t gdo_get_status(gdo_handle_t handle, gdo_status_t *status);
 
 /**
  * @brief Starts the task that syncs the state of the GDO with the controller.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if task creation fails, ESP_ERR_NOT_FINISHED if the task is already running.
 */
-esp_err_t gdo_sync(void);
+esp_err_t gdo_sync(gdo_handle_t handle);
 
 /**
  * @brief Opens the door.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, other non-zero errors.
 */
-esp_err_t gdo_door_open(void);
+esp_err_t gdo_door_open(gdo_handle_t handle);
 
 /**
  * @brief Closes the door.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, other non-zero errors.
 */
-esp_err_t gdo_door_close(void);
+esp_err_t gdo_door_close(gdo_handle_t handle);
 
 /**
  * @brief Stops the door.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_door_stop(void);
+esp_err_t gdo_door_stop(gdo_handle_t handle);
 
 /**
  * @brief Toggles the door.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_door_toggle(void);
+esp_err_t gdo_door_toggle(gdo_handle_t handle);
 
 /**
  * @brief Moves the door to a specific target.
+ * @param handle The GDO instance handle.
  * @param target The target position to move the door to.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_door_move_to_target(uint32_t target);
+esp_err_t gdo_door_move_to_target(gdo_handle_t handle, uint32_t target);
 
 /**
  * @brief Turns the light on.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_light_on(void);
+esp_err_t gdo_light_on(gdo_handle_t handle);
 
 /**
  * @brief Turns the light off.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_light_off(void);
+esp_err_t gdo_light_off(gdo_handle_t handle);
 
 /**
  * @brief Toggles the light.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NOT_FOUND if current state is unknown,
  * ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_light_toggle(void);
+esp_err_t gdo_light_toggle(gdo_handle_t handle);
 
 /**
  * @brief Locks the door.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_lock(void);
+esp_err_t gdo_lock(gdo_handle_t handle);
 
 /**
  * @brief Unlocks the door.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_unlock(void);
+esp_err_t gdo_unlock(gdo_handle_t handle);
 
 /**
  * @brief Toggles the lock.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NOT_FOUND if current state is unknown,
  * ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_toggle_lock(void);
+esp_err_t gdo_toggle_lock(gdo_handle_t handle);
 
 /**
  * @brief Activates the learn mode.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_activate_learn(void);
+esp_err_t gdo_activate_learn(gdo_handle_t handle);
 
 /**
  * @brief Deactivates the learn mode.
+ * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_deactivate_learn(void);
+esp_err_t gdo_deactivate_learn(gdo_handle_t handle);
 
 /**
  * @brief Clears the paired devices.
+ * @param handle The GDO instance handle.
  * @param type The type of paired devices to clear.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-esp_err_t gdo_clear_paired_devices(gdo_paired_device_type_t type);
+esp_err_t gdo_clear_paired_devices(gdo_handle_t handle, gdo_paired_device_type_t type);
 
 /**
  * @brief Get the door state as a string.
@@ -372,52 +399,59 @@ const char *gdo_protocol_type_to_string(gdo_protocol_type_t type);
 
 /**
  * @brief Sets the Security+ V2 rolling code.
+ * @param handle The GDO instance handle.
  * @param rolling_code The rolling code to set.
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the GDO is already synced.
 */
-esp_err_t gdo_set_rolling_code(uint32_t rolling_code);
+esp_err_t gdo_set_rolling_code(gdo_handle_t handle, uint32_t rolling_code);
 
 /**
  * @brief Sets the Security+ V2 client id.
+ * @param handle The GDO instance handle.
  * @param client_id The client id to set.
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the GDO is already synced.
 */
-esp_err_t gdo_set_client_id(uint32_t client_id);
+esp_err_t gdo_set_client_id(gdo_handle_t handle, uint32_t client_id);
 
 /**
  * @brief Sets the protocol to use to communicate with the GDO.
+ * @param handle The GDO instance handle.
  * @param protocol The protocol to use.
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the protocol is invalid,
  * ESP_ERR_INVALID_STATE if the protocol is already set.
 */
-esp_err_t gdo_set_protocol(gdo_protocol_type_t protocol);
+esp_err_t gdo_set_protocol(gdo_handle_t handle, gdo_protocol_type_t protocol);
 
 /**
  * @brief Sets the time the door takes to open from fully closed in milliseconds.
+ * @param handle The GDO instance handle.
  * @param ms The time the door takes to open from fully closed in milliseconds.
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the ms is invalid.
 */
-esp_err_t gdo_set_open_duration(uint16_t ms);
+esp_err_t gdo_set_open_duration(gdo_handle_t handle, uint16_t ms);
 
 /**
  * @brief Sets the time the door takes to close from fully open in milliseconds.
+ * @param handle The GDO instance handle.
  * @param ms The time the door takes to close from fully open in milliseconds.
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the ms is invalid.
 */
-esp_err_t gdo_set_close_duration(uint16_t ms);
+esp_err_t gdo_set_close_duration(gdo_handle_t handle, uint16_t ms);
 
 /**
  * @brief Sets the minimum time in milliseconds to wait between sending consecutive commands.
+ * @param handle The GDO instance handle.
  * @param ms The minimum time in milliseconds.
  * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the time is invalid.
 */
-esp_err_t gdo_set_min_command_interval(uint32_t ms);
+esp_err_t gdo_set_min_command_interval(gdo_handle_t handle, uint32_t ms);
 
 /**
  * @brief Enables or disables the toggle only mode, may be required by openers that do not have obstruction sensors connected.
+ * @param handle The GDO instance handle.
  * @param toggle_only true to enable toggle only mode, false to disable.
  */
-void gdo_set_toggle_only(bool toggle_only);
+void gdo_set_toggle_only(gdo_handle_t handle, bool toggle_only);
 
 #ifdef __cplusplus
 }
