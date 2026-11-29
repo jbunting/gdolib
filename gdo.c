@@ -1692,7 +1692,10 @@ static void gdo_main_task(void* arg) {
                     break;
                 }
 
-                if (rx_pending || gpio_get_level(ctx->config.uart_rx_pin)) {
+                // The bus is busy when the RX pin is away from its idle level.
+                // A UART line idles high (mark), so the raw pin idles low when
+                // RX is inverted and high when it is not.
+                if (rx_pending || gpio_get_level(ctx->config.uart_rx_pin) == (ctx->config.invert_rx ? 1 : 0)) {
                     // If not synced yet just delete the message as the sync loop will resend it
                     if (!ctx->status.synced) {
                         xQueueReceive(ctx->tx_queue, &tx_message, 0);
