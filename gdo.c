@@ -209,8 +209,15 @@ esp_err_t gdo_init(const gdo_config_t *config, gdo_handle_t *handle) {
         goto fail;
     }
 
-    if (ctx->config.invert_uart) {
-        err = uart_set_line_inverse(ctx->config.uart_num, UART_SIGNAL_RXD_INV | UART_SIGNAL_TXD_INV);
+    // invert_uart is shorthand for both lines; invert_tx / invert_rx select one.
+    // Interfaces with different front ends per line (e.g. an opto-isolated
+    // board with a non-inverting TX and an inverting RX) need them separately.
+    ctx->config.invert_tx = ctx->config.invert_tx || ctx->config.invert_uart;
+    ctx->config.invert_rx = ctx->config.invert_rx || ctx->config.invert_uart;
+    if (ctx->config.invert_tx || ctx->config.invert_rx) {
+        err = uart_set_line_inverse(ctx->config.uart_num,
+                                    (ctx->config.invert_tx ? UART_SIGNAL_TXD_INV : 0) |
+                                    (ctx->config.invert_rx ? UART_SIGNAL_RXD_INV : 0));
         if (err != ESP_OK) {
             goto fail;
         }
@@ -1685,7 +1692,10 @@ static void gdo_main_task(void* arg) {
                     break;
                 }
 
-                if (rx_pending || gpio_get_level(ctx->config.uart_rx_pin)) {
+                // The bus is busy when the RX pin is away from its idle level.
+                // A UART line idles high (mark), so the raw pin idles low when
+                // RX is inverted and high when it is not.
+                if (rx_pending || gpio_get_level(ctx->config.uart_rx_pin) == (ctx->config.invert_rx ? 1 : 0)) {
                     // If not synced yet just delete the message as the sync loop will resend it
                     if (!ctx->status.synced) {
                         xQueueReceive(ctx->tx_queue, &tx_message, 0);

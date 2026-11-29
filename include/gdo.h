@@ -155,10 +155,12 @@ typedef struct {
 typedef struct {
     uart_port_t uart_num; // UART port number
     bool obst_from_status; // Use obstruction status from status message
-    bool invert_uart; // Invert UART signal
+    bool invert_uart; // Invert both UART lines (TX and RX); same as setting invert_tx and invert_rx
     gpio_num_t uart_tx_pin; // UART TX pin
     gpio_num_t uart_rx_pin; // UART RX pin
     gpio_num_t obst_in_pin; // Obstruction input pin
+    bool invert_tx; // Invert the UART TX line only (ORed with invert_uart)
+    bool invert_rx; // Invert the UART RX line only (ORed with invert_uart)
 } gdo_config_t;
 
 #define GDO_PAIRED_DEVICE_COUNT_UNKNOWN 0xff
