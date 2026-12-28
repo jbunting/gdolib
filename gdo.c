@@ -1537,6 +1537,7 @@ static void gdo_main_task(void* arg) {
     uint8_t rx_buffer[RX_BUFFER_SIZE * 2]; // double the size to prevent overflow
     uint16_t rx_buf_index = 0;
     uint8_t rx_pending = 0;
+    uint32_t last_break_time = 0;
     gdo_tx_message_t tx_message = {};
     gdo_event_t event = {};
     gdo_cb_event_t cb_event = GDO_CB_EVENT_MAX;
@@ -1552,6 +1553,7 @@ static void gdo_main_task(void* arg) {
                 // All messages from the GDO start with a break if using V2 protocol.
                 if (ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
                     ++rx_pending;
+                    last_break_time = esp_timer_get_time() / 1000;
                 }
                 break;
             case UART_DATA: {
@@ -1690,6 +1692,16 @@ static void gdo_main_task(void* arg) {
                         ESP_LOGE(ctx->tag, "Failed to schedule TX pending event, %s", esp_err_to_name(err));
                     }
                     break;
+                }
+
+                // A break announces a packet, but the packet doesn't always follow: the
+                // echo of our own break is counted here while transmit_packet() flushes
+                // the echoed bytes, and a packet too distorted to read never arrives.
+                // Without this, rx_pending then stays set until the next good packet and
+                // every TX in between is dropped (unsynced) or requeued (synced).
+                if (rx_pending && now - last_break_time > RX_PENDING_TIMEOUT_MS) {
+                    ESP_LOGD(ctx->tag, "Clearing %u stale pending message(s)", rx_pending);
+                    rx_pending = 0;
                 }
 
                 // The bus is busy when the RX pin is away from its idle level.

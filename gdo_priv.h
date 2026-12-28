@@ -30,6 +30,9 @@ extern "C" {
 #include "esp_log.h"
 
 #define RX_BUFFER_SIZE 160
+// A whole V2 packet, break included, takes about 23ms at 9600 baud. A break
+// older than this no longer has a packet on the way.
+#define RX_PENDING_TIMEOUT_MS 60
 #define GDO_PACKET_SIZE(ctx) (((ctx)->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) ? 19UL : 2UL)
 
 /* Fallback log tag used by the stateless helpers in gdo_utils.c. gdo.c logs
