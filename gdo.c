@@ -896,6 +896,20 @@ void gdo_set_toggle_only(gdo_handle_t gdo, bool toggle_only) {
 /************************************ LOCAL FUNCTIONS ************************************/
 
 /**
+ * @brief Drops everything waiting in the TX and event queues before a sync stage.
+ * @details Each queued packet is sent by its own GDO_EVENT_TX_PENDING. Resetting
+ * only the event queue strands packets in the TX queue: later events then send
+ * those old packets first, and once the queue is full nothing is sent again.
+*/
+static void reset_queues(gdo_ctx_t *ctx) {
+    gdo_tx_message_t message;
+    while (xQueueReceive(ctx->tx_queue, &message, 0) == pdTRUE) {
+        free(message.packet);
+    }
+    xQueueReset(ctx->event_queue);
+}
+
+/**
  * @brief This task stated by `gdo_sync()` to sync the state of the GDO with the controller.
  * @details This task will query the GDO for the current state of the door, and device information
  * in a loop until timeout or all information is received. Once complete an event of GDO_SYNC_COMPLETE
@@ -909,7 +923,7 @@ static void gdo_sync_task(void* arg) {
         uart_set_baudrate(ctx->config.uart_num, 1200);
         uart_set_parity(ctx->config.uart_num, UART_PARITY_EVEN);
         uart_flush(ctx->config.uart_num);
-        xQueueReset(ctx->event_queue);
+        reset_queues(ctx);
 
         // Delay forever if there is a smart panel connected to allow it to come online and sync before we do anything.
         ulTaskNotifyTake(pdTRUE, ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL ? portMAX_DELAY : pdMS_TO_TICKS(2500));
@@ -930,7 +944,7 @@ static void gdo_sync_task(void* arg) {
                 goto done;
             } else {
                 uart_flush(ctx->config.uart_num);
-                xQueueReset(ctx->event_queue);
+                reset_queues(ctx);
                 esp_timer_start_periodic(v1_status_timer, 250 * 1000);
             }
 
@@ -956,7 +970,7 @@ static void gdo_sync_task(void* arg) {
     uart_set_baudrate(ctx->config.uart_num, 9600);
     uart_set_parity(ctx->config.uart_num, UART_PARITY_DISABLE);
     uart_flush(ctx->config.uart_num);
-    xQueueReset(ctx->event_queue);
+    reset_queues(ctx);
 
     for (;;) {
         if ((esp_timer_get_time() / 1000) > timeout) {
@@ -1342,6 +1356,7 @@ static esp_err_t queue_command(gdo_ctx_t *ctx, gdo_command_t command, uint8_t ni
 
     print_buffer(ctx->status.protocol, message.packet, true);
     if (xQueueSendToBack(ctx->tx_queue, &message, 0) == pdFALSE) {
+        free(message.packet);
         return ESP_ERR_NO_MEM;
     }
 
@@ -1716,8 +1731,9 @@ static void gdo_main_task(void* arg) {
                 if (rx_pending || gpio_get_level(ctx->config.uart_rx_pin) == (ctx->config.invert_rx ? 1 : 0)) {
                     // If not synced yet just delete the message as the sync loop will resend it
                     if (!ctx->status.synced) {
-                        xQueueReceive(ctx->tx_queue, &tx_message, 0);
-                        free(tx_message.packet);
+                        if (xQueueReceive(ctx->tx_queue, &tx_message, 0) == pdTRUE) {
+                            free(tx_message.packet);
+                        }
                         break;
                     }
 
