@@ -1037,12 +1037,18 @@ done:
         if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
             ctx->status.toggle_only = true;
         }
-    } else if (!ctx->protocol_forced) {
+    } else if (!ctx->protocol_forced && ctx->status.door == GDO_DOOR_STATE_UNKNOWN) {
+        // Only start detection over if nothing answered. A known door state means
+        // the opener did answer on V2 and a later query timed out; going back to
+        // V1 detection then would take that door state for a V1 panel's.
         ctx->status.protocol = 0;
     }
 
-    queue_event(ctx, (gdo_event_t){GDO_EVENT_SYNC_COMPLETE});
+    // Clear the handle before announcing completion. The main task can run the
+    // callback on the other core straight away, and a gdo_sync() retry from there
+    // fails with ESP_ERR_NOT_FINISHED while the handle is still set.
     ctx->sync_task_handle = NULL;
+    queue_event(ctx, (gdo_event_t){GDO_EVENT_SYNC_COMPLETE});
     vTaskDelete(NULL);
 }
 
