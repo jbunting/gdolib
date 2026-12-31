@@ -30,6 +30,8 @@ extern "C" {
 #include "esp_log.h"
 
 #define RX_BUFFER_SIZE 160
+// User callbacks run in the main task, on top of its own 320 byte RX buffer.
+#define GDO_MAIN_TASK_STACK_SIZE 6144
 // A whole V2 packet, break included, takes about 23ms at 9600 baud. A break
 // older than this no longer has a packet on the way.
 #define RX_PENDING_TIMEOUT_MS 60
@@ -182,6 +184,8 @@ struct gdo_ctx {
     gdo_config_t config;
     gdo_event_callback_t event_callback;
     void *user_cb_arg;
+    gdo_trace_callback_t trace_callback;
+    void *trace_cb_arg;
     bool protocol_forced;
     uint32_t door_start_moving_ms;
     uint32_t tx_delay_ms;

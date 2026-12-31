@@ -18,6 +18,7 @@
 #include "secplus.h"
 #include "gdo_priv.h"
 #include <string.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -26,6 +27,7 @@
 
 
 /***************************** LOCAL FUNCTION DECLARATIONS ****************************/
+static void trace(gdo_ctx_t *ctx, const char *format, ...) __attribute__((format(printf, 2, 3)));
 static void obst_isr_handler(void* arg);
 static void gdo_main_task(void* arg);
 static void gdo_sync_task(void* arg);
@@ -345,7 +347,7 @@ esp_err_t gdo_start(gdo_handle_t gdo, gdo_event_callback_t event_callback, void 
 
     uart_flush(ctx->config.uart_num);
 
-    if (xTaskCreate(gdo_main_task, "gdo_main_task", 4096, ctx, 15, &ctx->main_task_handle) != pdPASS) {
+    if (xTaskCreate(gdo_main_task, "gdo_main_task", GDO_MAIN_TASK_STACK_SIZE, ctx, 15, &ctx->main_task_handle) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -893,7 +895,40 @@ void gdo_set_toggle_only(gdo_handle_t gdo, bool toggle_only) {
     ctx->status.toggle_only = toggle_only;
 }
 
+esp_err_t gdo_set_trace_callback(gdo_handle_t gdo, gdo_trace_callback_t callback, void *user_arg) {
+    gdo_ctx_t *ctx = gdo;
+    if (!ctx) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ctx->trace_cb_arg = user_arg;
+    ctx->trace_callback = callback;
+    return ESP_OK;
+}
+
 /************************************ LOCAL FUNCTIONS ************************************/
+
+/**
+ * @brief Formats a line for the trace callback. Does nothing when tracing is off.
+*/
+static void trace(gdo_ctx_t *ctx, const char *format, ...) {
+    if (!ctx->trace_callback) {
+        return;
+    }
+    char message[112];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    ctx->trace_callback(message, ctx->trace_cb_arg);
+}
+
+/**
+ * @brief Names a command for the trace, whichever protocol is in use.
+*/
+static const char *trace_cmd(gdo_ctx_t *ctx, uint32_t cmd) {
+    return ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ? cmd_to_string((gdo_command_t)cmd)
+                                                            : v1_cmd_to_string((gdo_v1_command_t)cmd);
+}
 
 /**
  * @brief Drops everything waiting in the TX and event queues before a sync stage.
@@ -1355,7 +1390,9 @@ static esp_err_t queue_command(gdo_ctx_t *ctx, gdo_command_t command, uint8_t ni
     }
 
     print_buffer(ctx->status.protocol, message.packet, true);
+    trace(ctx, "queued %s, next code %" PRIu32, trace_cmd(ctx, command), ctx->status.rolling_code);
     if (xQueueSendToBack(ctx->tx_queue, &message, 0) == pdFALSE) {
+        trace(ctx, "dropped %s: send queue full", trace_cmd(ctx, command));
         free(message.packet);
         return ESP_ERR_NO_MEM;
     }
@@ -1474,6 +1511,7 @@ static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
     data &= ~0xf000;
 
     if ((fixed & 0xFFFFFFFF) == ctx->status.client_id) { // my commands
+        trace(ctx, "heard our own packet");
         ESP_LOGE(ctx->tag, "received mine: rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
         return;
     } else {
@@ -1485,6 +1523,7 @@ static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
     uint8_t byte1 = (data >> 16) & 0xff;
     uint8_t byte2 = (data >> 24) & 0xff;
 
+    trace(ctx, "received %s (%03x) from %08" PRIx32 " data=%08" PRIx32, cmd_to_string(cmd), cmd, (uint32_t)fixed, data);
     ESP_LOGI(ctx->tag, "cmd=%03x (%s) byte2=%02x byte1=%02x nibble=%01x", cmd, cmd_to_string(cmd), byte2, byte1, nibble);
 
     if (cmd == GDO_CMD_STATUS) {
@@ -1604,6 +1643,7 @@ static void gdo_main_task(void* arg) {
                     }
 
                     if (rx_packet_size < GDO_PACKET_SIZE(ctx)) {
+                        trace(ctx, "ignored short packet: %u bytes", rx_packet_size);
                         ESP_LOGW(ctx->tag, "Ignoring RX packet size %u, pending: %u", rx_packet_size, rx_pending);
                         uart_read_bytes(ctx->config.uart_num, rx_buffer, rx_packet_size, 0);
                         if (rx_pending) {
@@ -1632,6 +1672,7 @@ static void gdo_main_task(void* arg) {
                         if (uart_read_bytes(ctx->config.uart_num, rx_buffer, GDO_PACKET_SIZE(ctx), 0) == GDO_PACKET_SIZE(ctx)) {
                             // check for the GDO packet start (0x55 0x01 0x00)
                             if (memcmp(rx_buffer, "\x55\x01\x00", 3) != 0) {
+                                trace(ctx, "bad packet start: %02x%02x%02x", rx_buffer[0], rx_buffer[1], rx_buffer[2]);
                                 ESP_LOGE(ctx->tag, "RX data signature error: 0x%02x%02x%02x", rx_buffer[0], rx_buffer[1], rx_buffer[2]);
                                 rx_pending--;
                                 continue;
@@ -1693,12 +1734,14 @@ static void gdo_main_task(void* arg) {
                 rx_buf_index = 0;
                 break;
             case UART_BUFFER_FULL:
+                trace(ctx, "receive overflow, events flushed");
                 ESP_LOGE(ctx->tag, "RX buffer full, flushing.");
                 uart_flush_input(ctx->config.uart_num);
                 xQueueReset(ctx->event_queue);
                 rx_buf_index = 0;
                 break;
             case UART_FIFO_OVF:
+                trace(ctx, "receive overflow, events flushed");
                 ESP_LOGE(ctx->tag, "RX FIFO overflow, flushing.");
                 uart_flush_input(ctx->config.uart_num);
                 rx_buf_index = 0;
@@ -1729,6 +1772,9 @@ static void gdo_main_task(void* arg) {
                 // A UART line idles high (mark), so the raw pin idles low when
                 // RX is inverted and high when it is not.
                 if (rx_pending || gpio_get_level(ctx->config.uart_rx_pin) == (ctx->config.invert_rx ? 1 : 0)) {
+                    trace(ctx, "bus busy (packets due %u, rx pin %d), %s", rx_pending,
+                          gpio_get_level(ctx->config.uart_rx_pin),
+                          ctx->status.synced ? "retry in 150 ms" : "dropped");
                     // If not synced yet just delete the message as the sync loop will resend it
                     if (!ctx->status.synced) {
                         if (xQueueReceive(ctx->tx_queue, &tx_message, 0) == pdTRUE) {
@@ -1760,6 +1806,13 @@ static void gdo_main_task(void* arg) {
                 } else {
                     ESP_LOGE(ctx->tag, "TX queue empty, no message to send.");
                     err = ESP_ERR_INVALID_ARG;
+                }
+
+                if (err == ESP_ERR_INVALID_ARG) {
+                    trace(ctx, "nothing left to send");
+                } else {
+                    trace(ctx, "%s %s, %" PRIu32 " ms after queueing: %s", err == ESP_OK ? "sent" : "NOT sent",
+                          trace_cmd(ctx, tx_message.cmd), now - tx_message.sent_ms, esp_err_to_name(err));
                 }
 
                 if (err != ESP_OK) {

@@ -174,6 +174,11 @@ typedef struct {
 typedef void (*gdo_event_callback_t)(const gdo_status_t *status, gdo_cb_event_t event, void *user_arg);
 
 /**
+ * @brief Receives one line of text per step of the bus traffic. See gdo_set_trace_callback().
+*/
+typedef void (*gdo_trace_callback_t)(const char *message, void *user_arg);
+
+/**
  * @brief Opaque handle to a single GDO connection (one per UART port).
  * @details Obtained from gdo_init() and passed to every other API function.
  * Multiple handles may be created and driven concurrently, one per UART port.
@@ -454,6 +459,18 @@ esp_err_t gdo_set_min_command_interval(gdo_handle_t handle, uint32_t ms);
  * @param toggle_only true to enable toggle only mode, false to disable.
  */
 void gdo_set_toggle_only(gdo_handle_t handle, bool toggle_only);
+
+/**
+ * @brief Reports every command queued, sent, held back or dropped, and every packet received.
+ * @details For hosts that compile out or filter ESP-IDF logs. The callback runs in whichever
+ * task did the work (the driver's own tasks, the esp_timer task or the caller's), so it must be
+ * quick. The message is only valid during the call.
+ * @param handle The GDO instance handle.
+ * @param callback The function to call, or NULL to turn tracing off. Set it before gdo_start().
+ * @param user_arg Optional argument passed to the callback.
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the handle is NULL.
+ */
+esp_err_t gdo_set_trace_callback(gdo_handle_t handle, gdo_trace_callback_t callback, void *user_arg);
 
 #ifdef __cplusplus
 }
