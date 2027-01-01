@@ -1639,7 +1639,7 @@ static void gdo_main_task(void* arg) {
     gdo_event_t event = {};
     gdo_cb_event_t cb_event = GDO_CB_EVENT_MAX;
     esp_err_t err = ESP_OK;
-    uint32_t last_tx_time = 0;
+    uint32_t last_packet_time = 0; // last packet sent, or on V2 also received
 
     for (;;) {
         if (xQueueReceive(ctx->event_queue, (void*)&event, (TickType_t)portMAX_DELAY)) {
@@ -1716,6 +1716,7 @@ static void gdo_main_task(void* arg) {
                             }
 
                             print_buffer(ctx->status.protocol, rx_buffer, false);
+                            last_packet_time = esp_timer_get_time() / 1000;
                             decode_packet(ctx, rx_buffer);
                         } else {
                             // More breaks than packets. This is normal right after we send: our
@@ -1788,9 +1789,15 @@ static void gdo_main_task(void* arg) {
                 break;
             case GDO_EVENT_TX_PENDING: {
                 uint32_t now = esp_timer_get_time() / 1000;
-                if (now - last_tx_time < ctx->tx_delay_ms) {
-                    ESP_LOGD(ctx->tag, "TX pending, waiting, %" PRIu32 "ms since last TX", now - last_tx_time);
-                    err = schedule_event(ctx, GDO_EVENT_TX_PENDING,(ctx->tx_delay_ms - (now - last_tx_time)) * 1000);
+                uint32_t gap_ms = ctx->tx_delay_ms;
+                if (ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 && gap_ms < V2_MIN_GAP_MS) {
+                    gap_ms = V2_MIN_GAP_MS;
+                }
+
+                uint32_t quiet_ms = now - last_packet_time;
+                if (quiet_ms < gap_ms) {
+                    ESP_LOGD(ctx->tag, "TX pending, waiting, %" PRIu32 "ms since last packet", quiet_ms);
+                    err = schedule_event(ctx, GDO_EVENT_TX_PENDING, (gap_ms - quiet_ms) * 1000);
                     if (err != ESP_OK) {
                         ESP_LOGE(ctx->tag, "Failed to schedule TX pending event, %s", esp_err_to_name(err));
                     }
@@ -1861,7 +1868,7 @@ static void gdo_main_task(void* arg) {
                 } else {
                     ESP_LOGD(ctx->tag, "Sent command: %s", ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
                              cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
-                    last_tx_time = esp_timer_get_time() / 1000;
+                    last_packet_time = esp_timer_get_time() / 1000;
                 }
 
                 break;
