@@ -69,6 +69,12 @@ static esp_err_t queue_event(gdo_ctx_t *ctx, gdo_event_t event);
 /* Per-connection state now lives in gdo_ctx_t (see gdo_priv.h);
  * a pointer to it is threaded through every function as `ctx`. */
 
+// Travel time assumed for the position estimate until a full open or close has been timed.
+static const uint32_t DEFAULT_TRAVEL_MS = 12000;
+
+// Closest the position estimate gets to fully open (0) or fully closed (10000), in 1/100 %.
+static const int32_t PARTIAL_POSITION_MARGIN = 100;
+
 // Empirical offset added to the move-to-target STOP delay to compensate for the
 // difference between OPEN and STOP command latencies. Default 0; tune on the
 // bench by observing actual landing position vs. requested target.
@@ -1152,24 +1158,46 @@ static void motion_detect_timer_cb(void* arg) {
     update_motion_state(ctx, GDO_MOTION_STATE_CLEAR);
 }
 
+static int32_t clamp_partial_position(int32_t position) {
+    if (position < PARTIAL_POSITION_MARGIN) {
+        return PARTIAL_POSITION_MARGIN;
+    }
+    if (position > 10000 - PARTIAL_POSITION_MARGIN) {
+        return 10000 - PARTIAL_POSITION_MARGIN;
+    }
+    return position;
+}
+
+/**
+ * @brief Advances the position estimate by the time moved since the last update.
+ * @details Uses the travel time of the current direction, else that of the other direction, else a
+ * typical one. The estimate never reaches fully open or closed: only the opener's status can say
+ * that, and a door stopped just short of closed must not be reported as closed.
+*/
+static void update_position_estimate(gdo_ctx_t *ctx) {
+    bool opening = ctx->status.door == GDO_DOOR_STATE_OPENING;
+    uint32_t travel_ms = opening ? ctx->status.open_ms : ctx->status.close_ms;
+    if (travel_ms == 0) {
+        travel_ms = opening ? ctx->status.close_ms : ctx->status.open_ms;
+    }
+    if (travel_ms == 0) {
+        travel_ms = DEFAULT_TRAVEL_MS;
+    }
+
+    uint32_t duration = (uint32_t)(esp_timer_get_time() / 1000) - ctx->door_start_moving_ms;
+    int32_t delta = (int32_t)(((uint64_t)duration * 10000) / travel_ms);
+
+    ctx->status.door_position = clamp_partial_position(ctx->status.door_position + (opening ? -delta : delta));
+    ctx->door_start_moving_ms += duration;
+}
+
 /**
  * @brief This timer is started when the door starts moving and will queue an event of
  * `GDO_EVENT_DOOR_POSITION_UPDATE` every 500ms until the door stops.
 */
 static void door_position_sync_timer_cb(void* arg) {
     gdo_ctx_t *ctx = (gdo_ctx_t*)arg;
-    int32_t duration = (esp_timer_get_time() / 1000) - ctx->door_start_moving_ms;
-    float direction_ms = ctx->status.door == GDO_DOOR_STATE_OPENING ? -ctx->status.open_ms : ctx->status.close_ms;
-    float delta = (duration / direction_ms) * 10000.0f;
-
-    ctx->status.door_position += delta;
-    if (ctx->status.door_position < 0) {
-        ctx->status.door_position = 0;
-    } else if (ctx->status.door_position > 10000) {
-        ctx->status.door_position = 10000;
-    }
-
-    ctx->door_start_moving_ms += duration;
+    update_position_estimate(ctx);
 
     // For a partial-target move, clamp the estimate at the target and stop the timer.
     // The motor keeps running until the scheduled STOP fires; letting the estimate
@@ -1184,7 +1212,11 @@ static void door_position_sync_timer_cb(void* arg) {
         ctx->status.door_position = ctx->status.door_target;
     }
 
-    if (ctx->status.door_position == 0 || ctx->status.door_position == 10000 || partial_target_reached) {
+    bool end_reached = ctx->status.door == GDO_DOOR_STATE_OPENING
+                           ? ctx->status.door_position <= PARTIAL_POSITION_MARGIN
+                           : ctx->status.door_position >= 10000 - PARTIAL_POSITION_MARGIN;
+
+    if (end_reached || partial_target_reached) {
         esp_timer_stop(ctx->door_position_sync_timer);
     }
 
@@ -1557,6 +1589,11 @@ static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
         update_battery_state(ctx, byte1);
     } else if (cmd == GDO_CMD_OBST_1) {
         if (ctx->status.door == GDO_DOOR_STATE_OPEN || ctx->status.door == GDO_DOOR_STATE_CLOSING) {
+            // The door no longer closes, so stop counting. The next status sets the real position.
+            if (esp_timer_is_active(ctx->door_position_sync_timer)) {
+                esp_timer_stop(ctx->door_position_sync_timer);
+                update_position_estimate(ctx);
+            }
             ctx->status.door = GDO_DOOR_STATE_OPEN; // if the obstruction sensor tripped the door will go back to open state.
             queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
         }
@@ -1891,42 +1928,46 @@ static void gdo_main_task(void* arg) {
 /******************************* STATUS FUNCTIONS ************************************/
 
 static void update_door_state(gdo_ctx_t *ctx, const gdo_door_state_t door_state) {
-    if (door_state == ctx->status.door) {
+    // An obstruction sets OPEN early (see decode_packet), so a real OPEN may still have to fix the position.
+    bool open_position_stale = door_state == GDO_DOOR_STATE_OPEN && ctx->status.door_position > 0;
+    if (door_state == ctx->status.door && !open_position_stale) {
         return;
     }
 
     ESP_LOGD(ctx->tag, "Door state: %s", gdo_door_state_str[door_state]);
 
     if (!ctx->status.open_ms) {
-        if (door_state == GDO_DOOR_STATE_OPENING && ctx->status.door == GDO_DOOR_STATE_CLOSED) {
-            ctx->door_start_opening = esp_timer_get_time();
+        // Only an uninterrupted move from fully closed gives a valid measurement.
+        if (door_state == GDO_DOOR_STATE_OPENING) {
+            ctx->door_start_opening = ctx->status.door == GDO_DOOR_STATE_CLOSED ? esp_timer_get_time() : 0;
         }
         if (door_state == GDO_DOOR_STATE_OPEN && ctx->status.door == GDO_DOOR_STATE_OPENING && ctx->door_start_opening != 0) {
             ctx->status.open_ms = (uint16_t)((esp_timer_get_time() - ctx->door_start_opening) / 1000ULL);
             ESP_LOGV(ctx->tag, "Open time: %u", ctx->status.open_ms);
             queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_OPEN_DURATION_MEASUREMENT});
         }
-        if (door_state == GDO_DOOR_STATE_STOPPED) {
-            ctx->door_start_opening = -1;
-        }
     }
 
     if (!ctx->status.close_ms) {
-        if (door_state == GDO_DOOR_STATE_CLOSING && ctx->status.door == GDO_DOOR_STATE_OPEN) {
-            ctx->door_start_closing = esp_timer_get_time();
+        // Only an uninterrupted move from fully open gives a valid measurement.
+        if (door_state == GDO_DOOR_STATE_CLOSING) {
+            ctx->door_start_closing = ctx->status.door == GDO_DOOR_STATE_OPEN ? esp_timer_get_time() : 0;
         }
         if (door_state == GDO_DOOR_STATE_CLOSED && ctx->status.door == GDO_DOOR_STATE_CLOSING && ctx->door_start_closing != 0) {
             ctx->status.close_ms = (uint16_t)((esp_timer_get_time() - ctx->door_start_closing) / 1000ULL);
             ESP_LOGV(ctx->tag, "Close time: %u", ctx->status.close_ms);
             queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_CLOSE_DURATION_MEASUREMENT});
         }
-        if (door_state == GDO_DOOR_STATE_STOPPED) {
-            ctx->door_start_closing = -1;
-        }
+    }
+
+    // Count the time since the last timer tick while status.door still holds the old direction.
+    if (esp_timer_is_active(ctx->door_position_sync_timer)) {
+        esp_timer_stop(ctx->door_position_sync_timer);
+        update_position_estimate(ctx);
     }
 
     if (door_state == GDO_DOOR_STATE_OPENING || door_state == GDO_DOOR_STATE_CLOSING) {
-        if (ctx->status.door_position >= 0 && ctx->status.close_ms > 0 && ctx->status.open_ms > 0) {
+        if (ctx->status.door_position >= 0) {
             ctx->door_start_moving_ms = (uint32_t)(esp_timer_get_time() / 1000);
             if (esp_timer_start_periodic(ctx->door_position_sync_timer, 500 * 1000) != ESP_OK) {
                 ESP_LOGE(ctx->tag, "Failed to start door position sync timer");
@@ -1941,11 +1982,12 @@ static void update_door_state(gdo_ctx_t *ctx, const gdo_door_state_t door_state)
 
         ctx->status.last_move_direction = door_state;
     } else {
-        esp_timer_stop(ctx->door_position_sync_timer);
-
         if (door_state == GDO_DOOR_STATE_STOPPED) {
             if (ctx->status.door_position < 0) {
                 ESP_LOGW(ctx->tag, "Unknown door position");
+            } else {
+                // Also covers a stop without a tracked move, e.g. a missed status packet.
+                ctx->status.door_position = clamp_partial_position(ctx->status.door_position);
             }
         } else if (door_state == GDO_DOOR_STATE_OPEN) {
             ctx->status.door_position = 0;
