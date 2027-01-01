@@ -1681,7 +1681,9 @@ static void gdo_main_task(void* arg) {
                             print_buffer(ctx->status.protocol, rx_buffer, false);
                             decode_packet(ctx, rx_buffer);
                         } else {
-                            ESP_LOGE(ctx->tag, "RX buffer read error, %u pending messages.", rx_pending);
+                            // More breaks than packets. This is normal right after we send: our
+                            // own break is counted, but its echoed packet has been flushed.
+                            ESP_LOGD(ctx->tag, "No data for %u pending message(s)", rx_pending);
                         }
                         --rx_pending;
                     }
