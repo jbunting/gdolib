@@ -1502,7 +1502,7 @@ static esp_err_t transmit_packet(gdo_ctx_t *ctx, uint8_t *packet) {
         }
 
         // Don't flush our echo: a packet from the opener could be right behind it. The echo is
-        // recognized by its client id, and one that doesn't come back intact shows a collision.
+        // recognized by its client id.
         ctx->echo_due_time = (uint32_t)(esp_timer_get_time() / 1000) | 1;
     } else { // secplus v1, just send the byte
         if (uart_write_bytes(ctx->config.uart_num, packet, 1) < 0) {
@@ -1669,6 +1669,28 @@ static void check_poll_answer(gdo_ctx_t *ctx, uint8_t door, uint8_t light, uint8
 }
 
 /**
+ * @brief Counts bytes that could not be read, apart from our own packet coming back.
+ * @param received_ms When the bytes arrived.
+*/
+static void count_unreadable(gdo_ctx_t *ctx, const uint8_t *bytes, uint16_t length, uint32_t received_ms) {
+    bool echo = ctx->echo_due_time && (int32_t)(received_ms - ctx->echo_due_time) < V2_ECHO_WINDOW_MS;
+    if (echo) {
+        ++ctx->bus_stats.echo_lost;
+        ctx->echo_due_time = 0;
+    } else {
+        ++ctx->bus_stats.garbled;
+    }
+
+    if (ctx->trace_callback) {
+        char hex[2 * 40 + 1] = "";
+        for (uint16_t i = 0; i < length && i < 40; ++i) {
+            snprintf(hex + 2 * i, 3, "%02x", bytes[i]);
+        }
+        trace(ctx, "%s unreadable, %u: %s", echo ? "our echo" : "received", length, hex);
+    }
+}
+
+/**
  * @brief Decodes every V2 packet in the buffer, wherever it starts.
  * @details Chunks from the UART driver don't line up with packets: a break can show up as a 0 byte,
  * and one chunk can hold two packets.
@@ -1702,8 +1724,7 @@ static uint16_t parse_v2_bytes(gdo_ctx_t *ctx, uint8_t *buffer, uint16_t length)
 
     // One or two stray bytes are noise at the edge of a packet, not a lost one.
     if (junk > 2) {
-        ++ctx->bus_stats.garbled;
-        trace(ctx, "could not read %u received bytes", junk);
+        count_unreadable(ctx, buffer, length, esp_timer_get_time() / 1000);
     }
 
     memmove(buffer, buffer + pos, length - pos);
@@ -1836,8 +1857,7 @@ static void gdo_main_task(void* arg) {
                     uint32_t now = esp_timer_get_time() / 1000;
                     if (rx_buf_index && now - last_data_time > V2_PARTIAL_TIMEOUT_MS) {
                         if (rx_buf_index > 2) {
-                            ++ctx->bus_stats.garbled;
-                            trace(ctx, "packet cut short: %u bytes", rx_buf_index);
+                            count_unreadable(ctx, rx_buffer, rx_buf_index, last_data_time);
                         }
                         rx_buf_index = 0;
                     }
@@ -1971,7 +1991,7 @@ static void gdo_main_task(void* arg) {
                 if (ctx->echo_due_time) {
                     ++ctx->bus_stats.echo_lost;
                     ctx->echo_due_time = 0;
-                    trace(ctx, "our last packet was damaged on the bus");
+                    trace(ctx, "our last packet did not come back");
                 }
 
                 err = ESP_OK;

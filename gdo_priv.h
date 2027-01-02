@@ -37,6 +37,8 @@ extern "C" {
 #define RX_PENDING_TIMEOUT_MS 60
 // Bytes of one V2 packet follow each other directly, so a longer pause ends it.
 #define V2_PARTIAL_TIMEOUT_MS 30
+// Our own packet comes back within this long after it was sent.
+#define V2_ECHO_WINDOW_MS 50
 // A status this long after a poll is no longer its answer.
 #define POLL_ANSWER_TIMEOUT_MS 3000
 // Quiet time to leave on a V2 bus after any packet, ours or not, before sending.

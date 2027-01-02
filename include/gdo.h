@@ -230,8 +230,8 @@ esp_err_t gdo_sync(gdo_handle_t handle);
 */
 typedef struct {
     uint32_t missed;          /**< Polls that found a state nobody had announced */
-    uint32_t garbled;         /**< Received packets, or pieces of one, that could not be read */
-    uint32_t echo_lost;       /**< Packets of ours that did not come back intact; usually a collision */
+    uint32_t garbled;         /**< Received packets, or pieces of one, that could not be read, other than our own */
+    uint32_t echo_lost;       /**< Packets of ours that did not come back intact. The opener may still have read them. */
     uint32_t polls_unanswered; /**< Polls the opener did not answer */
 } gdo_bus_stats_t;
 
