@@ -62,11 +62,11 @@ Packet sizing is protocol-dependent: `GDO_PACKET_SIZE(ctx)` ([gdo_priv.h](gdo_pr
 
 Configured via `gdo_config_t.obst_from_status`:
 - `false` (default): a GPIO ISR on `obst_in_pin` counts pulses; `obst_timer` periodically classifies pulse density as obstructed/clear.
-- `true`: derive obstruction from the OBST_1/OBST_2 bits in incoming v2 status frames. This is faster but only works on Sec+ v2.
+- `true`: derive obstruction from the opener's own messages; Sec+ v2 only. `OBST_1` events set the state, and the beam bit in a later status confirms it (`handle_beam_event()` / `handle_beam_status()`). The bit lags about 4 s and can falsely read blocked on battery or after a power cut.
 
 ### Door position model
 
-Position is tracked as 0–10000 (0 = open, 10000 = closed). Openers don't report position directly — `gdo_door_move_to_target()` integrates `open_ms` / `close_ms` (set via `gdo_set_open_duration` / `gdo_set_close_duration`) against elapsed time. If those durations aren't known, `move_to_target` fails with `ESP_ERR_INVALID_STATE`.
+Position is tracked as 0–10000 (0 = open, 10000 = closed). Openers don't report position directly, so it is estimated while the door moves, using a default travel time until a full open or close has been timed. Estimates stay within 100–9900; exactly 0 or 10000 means the opener itself reported open or closed. `gdo_door_move_to_target()` integrates `open_ms` / `close_ms` (set via `gdo_set_open_duration` / `gdo_set_close_duration`) against elapsed time. If those durations aren't known, `move_to_target` fails with `ESP_ERR_INVALID_STATE`.
 
 `toggle_only` mode is for openers without a real status line: there is no "open" or "close" command, only a single toggle, so the driver tracks `last_move_direction` and may schedule a double-toggle to break out of a stopped state ([gdo.c:393](gdo.c#L393)).
 

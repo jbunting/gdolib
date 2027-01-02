@@ -174,6 +174,11 @@ typedef struct {
 typedef void (*gdo_event_callback_t)(const gdo_status_t *status, gdo_cb_event_t event, void *user_arg);
 
 /**
+ * @brief Receives one line of text per step of the bus traffic. See gdo_set_trace_callback().
+*/
+typedef void (*gdo_trace_callback_t)(const char *message, void *user_arg);
+
+/**
  * @brief Opaque handle to a single GDO connection (one per UART port).
  * @details Obtained from gdo_init() and passed to every other API function.
  * Multiple handles may be created and driven concurrently, one per UART port.
@@ -219,6 +224,33 @@ esp_err_t gdo_get_status(gdo_handle_t handle, gdo_status_t *status);
  * @return ESP_OK on success, ESP_ERR_NO_MEM if task creation fails, ESP_ERR_NOT_FINISHED if the task is already running.
 */
 esp_err_t gdo_sync(gdo_handle_t handle);
+
+/**
+ * @brief Counters for bus messages that were lost. Security+ 2.0 only.
+*/
+typedef struct {
+    uint32_t missed;          /**< Polls that found a state nobody had announced */
+    uint32_t garbled;         /**< Received packets, or pieces of one, that could not be read, other than our own */
+    uint32_t echo_lost;       /**< Packets of ours that did not come back intact. The opener may still have read them. */
+    uint32_t polls_unanswered; /**< Polls the opener did not answer */
+} gdo_bus_stats_t;
+
+/**
+ * @brief Reads the counters of lost bus messages.
+ * @param handle The GDO instance handle.
+ * @param stats a pointer to the structure to be filled.
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG if an argument is NULL.
+*/
+esp_err_t gdo_get_bus_stats(gdo_handle_t handle, gdo_bus_stats_t *stats);
+
+/**
+ * @brief Asks the opener for its status, to catch a change whose announcement was missed.
+ * @details Openers announce changes themselves, so this is a safety net; every few minutes is enough.
+ * @param handle The GDO instance handle.
+ * @return ESP_OK if the request was queued, ESP_ERR_INVALID_STATE if not synced, not on Security+ 2.0,
+ * the door is moving or another command is waiting. Try again later.
+*/
+esp_err_t gdo_poll_status(gdo_handle_t handle);
 
 /**
  * @brief Opens the door.
@@ -454,6 +486,18 @@ esp_err_t gdo_set_min_command_interval(gdo_handle_t handle, uint32_t ms);
  * @param toggle_only true to enable toggle only mode, false to disable.
  */
 void gdo_set_toggle_only(gdo_handle_t handle, bool toggle_only);
+
+/**
+ * @brief Reports every command queued, sent, held back or dropped, and every packet received.
+ * @details For hosts that compile out or filter ESP-IDF logs. The callback runs in whichever
+ * task did the work (the driver's own tasks, the esp_timer task or the caller's), so it must be
+ * quick. The message is only valid during the call.
+ * @param handle The GDO instance handle.
+ * @param callback The function to call, or NULL to turn tracing off. Set it before gdo_start().
+ * @param user_arg Optional argument passed to the callback.
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG if the handle is NULL.
+ */
+esp_err_t gdo_set_trace_callback(gdo_handle_t handle, gdo_trace_callback_t callback, void *user_arg);
 
 #ifdef __cplusplus
 }

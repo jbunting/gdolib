@@ -30,9 +30,20 @@ extern "C" {
 #include "esp_log.h"
 
 #define RX_BUFFER_SIZE 160
+// User callbacks run in the main task, on top of its own 320 byte RX buffer.
+#define GDO_MAIN_TASK_STACK_SIZE 6144
 // A whole V2 packet, break included, takes about 23ms at 9600 baud. A break
 // older than this no longer has a packet on the way.
 #define RX_PENDING_TIMEOUT_MS 60
+// Bytes of one V2 packet follow each other directly, so a longer pause ends it.
+#define V2_PARTIAL_TIMEOUT_MS 30
+// Our own packet comes back within this long after it was sent.
+#define V2_ECHO_WINDOW_MS 50
+// A status this long after a poll is no longer its answer.
+#define POLL_ANSWER_TIMEOUT_MS 3000
+// Quiet time to leave on a V2 bus after any packet, ours or not, before sending.
+// Openers can miss packets that come closer together, and nothing resends them.
+#define V2_MIN_GAP_MS 150
 #define GDO_PACKET_SIZE(ctx) (((ctx)->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) ? 19UL : 2UL)
 
 /* Fallback log tag used by the stateless helpers in gdo_utils.c. gdo.c logs
@@ -182,6 +193,8 @@ struct gdo_ctx {
     gdo_config_t config;
     gdo_event_callback_t event_callback;
     void *user_cb_arg;
+    gdo_trace_callback_t trace_callback;
+    void *trace_cb_arg;
     bool protocol_forced;
     uint32_t door_start_moving_ms;
     uint32_t tx_delay_ms;
@@ -199,8 +212,13 @@ struct gdo_ctx {
     /* State that previously lived in function-static variables; per-instance. */
     int64_t door_start_opening;
     int64_t door_start_closing;
+    gdo_bus_stats_t bus_stats;
+    uint32_t echo_due_time; // when we last sent a packet whose echo hasn't come back; 0 = none
+    uint32_t poll_time;     // when a status poll was queued that isn't answered yet; 0 = none
     uint32_t last_obstruction_time;
-    bool obst_clear_from_status;
+    uint32_t beam_blocked_hint_time; // last 0x0a1 that can mean a blocked beam
+    uint32_t beam_confirm_time;      // a status from this time on settles the beam state; 0 = none due
+    bool beam_events_have_flags;     // this opener says in OBST_1 whether the beam is blocked
     uint8_t v1_status_index;
 };
 typedef struct gdo_ctx gdo_ctx_t;

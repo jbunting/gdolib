@@ -18,6 +18,7 @@
 #include "secplus.h"
 #include "gdo_priv.h"
 #include <string.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -26,6 +27,7 @@
 
 
 /***************************** LOCAL FUNCTION DECLARATIONS ****************************/
+static void trace(gdo_ctx_t *ctx, const char *format, ...) __attribute__((format(printf, 2, 3)));
 static void obst_isr_handler(void* arg);
 static void gdo_main_task(void* arg);
 static void gdo_sync_task(void* arg);
@@ -49,7 +51,7 @@ static void update_ttc(gdo_ctx_t *ctx, uint16_t ttc_seconds);
 static void update_paired_devices(gdo_ctx_t *ctx, gdo_paired_device_type_t type, uint8_t count);
 static void update_battery_state(gdo_ctx_t *ctx, gdo_battery_state_t battery_state);
 static void update_door_state(gdo_ctx_t *ctx, const gdo_door_state_t door_state);
-static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet);
+static bool decode_packet(gdo_ctx_t *ctx, uint8_t *packet);
 static esp_err_t get_status(gdo_ctx_t *ctx);
 static esp_err_t get_openings(gdo_ctx_t *ctx);
 static esp_err_t send_door_action(gdo_ctx_t *ctx, gdo_door_action_t action);
@@ -66,6 +68,12 @@ static esp_err_t queue_event(gdo_ctx_t *ctx, gdo_event_t event);
 
 /* Per-connection state now lives in gdo_ctx_t (see gdo_priv.h);
  * a pointer to it is threaded through every function as `ctx`. */
+
+// Travel time assumed for the position estimate until a full open or close has been timed.
+static const uint32_t DEFAULT_TRAVEL_MS = 12000;
+
+// Closest the position estimate gets to fully open (0) or fully closed (10000), in 1/100 %.
+static const int32_t PARTIAL_POSITION_MARGIN = 100;
 
 // Empirical offset added to the move-to-target STOP delay to compensate for the
 // difference between OPEN and STOP command latencies. Default 0; tune on the
@@ -345,7 +353,7 @@ esp_err_t gdo_start(gdo_handle_t gdo, gdo_event_callback_t event_callback, void 
 
     uart_flush(ctx->config.uart_num);
 
-    if (xTaskCreate(gdo_main_task, "gdo_main_task", 4096, ctx, 15, &ctx->main_task_handle) != pdPASS) {
+    if (xTaskCreate(gdo_main_task, "gdo_main_task", GDO_MAIN_TASK_STACK_SIZE, ctx, 15, &ctx->main_task_handle) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -893,7 +901,78 @@ void gdo_set_toggle_only(gdo_handle_t gdo, bool toggle_only) {
     ctx->status.toggle_only = toggle_only;
 }
 
+esp_err_t gdo_set_trace_callback(gdo_handle_t gdo, gdo_trace_callback_t callback, void *user_arg) {
+    gdo_ctx_t *ctx = gdo;
+    if (!ctx) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ctx->trace_cb_arg = user_arg;
+    ctx->trace_callback = callback;
+    return ESP_OK;
+}
+
+esp_err_t gdo_get_bus_stats(gdo_handle_t gdo, gdo_bus_stats_t *stats) {
+    gdo_ctx_t *ctx = gdo;
+    if (!ctx || !stats) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *stats = ctx->bus_stats;
+    return ESP_OK;
+}
+
+esp_err_t gdo_poll_status(gdo_handle_t gdo) {
+    gdo_ctx_t *ctx = gdo;
+    if (!ctx || !ctx->status.synced || ctx->status.protocol != GDO_PROTOCOL_SEC_PLUS_V2 ||
+        ctx->status.door == GDO_DOOR_STATE_OPENING || ctx->status.door == GDO_DOOR_STATE_CLOSING ||
+        uxQueueMessagesWaiting(ctx->tx_queue) > 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (ctx->poll_time) {
+        ++ctx->bus_stats.polls_unanswered;
+    }
+    ctx->poll_time = (uint32_t)(esp_timer_get_time() / 1000) | 1;
+    return get_status(ctx);
+}
+
 /************************************ LOCAL FUNCTIONS ************************************/
+
+/**
+ * @brief Formats a line for the trace callback. Does nothing when tracing is off.
+*/
+static void trace(gdo_ctx_t *ctx, const char *format, ...) {
+    if (!ctx->trace_callback) {
+        return;
+    }
+    char message[112];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    ctx->trace_callback(message, ctx->trace_cb_arg);
+}
+
+/**
+ * @brief Names a command for the trace, whichever protocol is in use.
+*/
+static const char *trace_cmd(gdo_ctx_t *ctx, uint32_t cmd) {
+    return ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ? cmd_to_string((gdo_command_t)cmd)
+                                                            : v1_cmd_to_string((gdo_v1_command_t)cmd);
+}
+
+/**
+ * @brief Drops everything waiting in the TX and event queues before a sync stage.
+ * @details Each queued packet is sent by its own GDO_EVENT_TX_PENDING. Resetting
+ * only the event queue strands packets in the TX queue: later events then send
+ * those old packets first, and once the queue is full nothing is sent again.
+*/
+static void reset_queues(gdo_ctx_t *ctx) {
+    gdo_tx_message_t message;
+    while (xQueueReceive(ctx->tx_queue, &message, 0) == pdTRUE) {
+        free(message.packet);
+    }
+    xQueueReset(ctx->event_queue);
+}
 
 /**
  * @brief This task stated by `gdo_sync()` to sync the state of the GDO with the controller.
@@ -909,7 +988,7 @@ static void gdo_sync_task(void* arg) {
         uart_set_baudrate(ctx->config.uart_num, 1200);
         uart_set_parity(ctx->config.uart_num, UART_PARITY_EVEN);
         uart_flush(ctx->config.uart_num);
-        xQueueReset(ctx->event_queue);
+        reset_queues(ctx);
 
         // Delay forever if there is a smart panel connected to allow it to come online and sync before we do anything.
         ulTaskNotifyTake(pdTRUE, ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL ? portMAX_DELAY : pdMS_TO_TICKS(2500));
@@ -930,7 +1009,7 @@ static void gdo_sync_task(void* arg) {
                 goto done;
             } else {
                 uart_flush(ctx->config.uart_num);
-                xQueueReset(ctx->event_queue);
+                reset_queues(ctx);
                 esp_timer_start_periodic(v1_status_timer, 250 * 1000);
             }
 
@@ -956,7 +1035,7 @@ static void gdo_sync_task(void* arg) {
     uart_set_baudrate(ctx->config.uart_num, 9600);
     uart_set_parity(ctx->config.uart_num, UART_PARITY_DISABLE);
     uart_flush(ctx->config.uart_num);
-    xQueueReset(ctx->event_queue);
+    reset_queues(ctx);
 
     for (;;) {
         if ((esp_timer_get_time() / 1000) > timeout) {
@@ -1037,12 +1116,18 @@ done:
         if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
             ctx->status.toggle_only = true;
         }
-    } else if (!ctx->protocol_forced) {
+    } else if (!ctx->protocol_forced && ctx->status.door == GDO_DOOR_STATE_UNKNOWN) {
+        // Only start detection over if nothing answered. A known door state means
+        // the opener did answer on V2 and a later query timed out; going back to
+        // V1 detection then would take that door state for a V1 panel's.
         ctx->status.protocol = 0;
     }
 
-    queue_event(ctx, (gdo_event_t){GDO_EVENT_SYNC_COMPLETE});
+    // Clear the handle before announcing completion. The main task can run the
+    // callback on the other core straight away, and a gdo_sync() retry from there
+    // fails with ESP_ERR_NOT_FINISHED while the handle is still set.
     ctx->sync_task_handle = NULL;
+    queue_event(ctx, (gdo_event_t){GDO_EVENT_SYNC_COMPLETE});
     vTaskDelete(NULL);
 }
 
@@ -1097,24 +1182,46 @@ static void motion_detect_timer_cb(void* arg) {
     update_motion_state(ctx, GDO_MOTION_STATE_CLEAR);
 }
 
+static int32_t clamp_partial_position(int32_t position) {
+    if (position < PARTIAL_POSITION_MARGIN) {
+        return PARTIAL_POSITION_MARGIN;
+    }
+    if (position > 10000 - PARTIAL_POSITION_MARGIN) {
+        return 10000 - PARTIAL_POSITION_MARGIN;
+    }
+    return position;
+}
+
+/**
+ * @brief Advances the position estimate by the time moved since the last update.
+ * @details Uses the travel time of the current direction, else that of the other direction, else a
+ * typical one. The estimate never reaches fully open or closed: only the opener's status can say
+ * that, and a door stopped just short of closed must not be reported as closed.
+*/
+static void update_position_estimate(gdo_ctx_t *ctx) {
+    bool opening = ctx->status.door == GDO_DOOR_STATE_OPENING;
+    uint32_t travel_ms = opening ? ctx->status.open_ms : ctx->status.close_ms;
+    if (travel_ms == 0) {
+        travel_ms = opening ? ctx->status.close_ms : ctx->status.open_ms;
+    }
+    if (travel_ms == 0) {
+        travel_ms = DEFAULT_TRAVEL_MS;
+    }
+
+    uint32_t duration = (uint32_t)(esp_timer_get_time() / 1000) - ctx->door_start_moving_ms;
+    int32_t delta = (int32_t)(((uint64_t)duration * 10000) / travel_ms);
+
+    ctx->status.door_position = clamp_partial_position(ctx->status.door_position + (opening ? -delta : delta));
+    ctx->door_start_moving_ms += duration;
+}
+
 /**
  * @brief This timer is started when the door starts moving and will queue an event of
  * `GDO_EVENT_DOOR_POSITION_UPDATE` every 500ms until the door stops.
 */
 static void door_position_sync_timer_cb(void* arg) {
     gdo_ctx_t *ctx = (gdo_ctx_t*)arg;
-    int32_t duration = (esp_timer_get_time() / 1000) - ctx->door_start_moving_ms;
-    float direction_ms = ctx->status.door == GDO_DOOR_STATE_OPENING ? -ctx->status.open_ms : ctx->status.close_ms;
-    float delta = (duration / direction_ms) * 10000.0f;
-
-    ctx->status.door_position += delta;
-    if (ctx->status.door_position < 0) {
-        ctx->status.door_position = 0;
-    } else if (ctx->status.door_position > 10000) {
-        ctx->status.door_position = 10000;
-    }
-
-    ctx->door_start_moving_ms += duration;
+    update_position_estimate(ctx);
 
     // For a partial-target move, clamp the estimate at the target and stop the timer.
     // The motor keeps running until the scheduled STOP fires; letting the estimate
@@ -1129,7 +1236,11 @@ static void door_position_sync_timer_cb(void* arg) {
         ctx->status.door_position = ctx->status.door_target;
     }
 
-    if (ctx->status.door_position == 0 || ctx->status.door_position == 10000 || partial_target_reached) {
+    bool end_reached = ctx->status.door == GDO_DOOR_STATE_OPENING
+                           ? ctx->status.door_position <= PARTIAL_POSITION_MARGIN
+                           : ctx->status.door_position >= 10000 - PARTIAL_POSITION_MARGIN;
+
+    if (end_reached || partial_target_reached) {
         esp_timer_stop(ctx->door_position_sync_timer);
     }
 
@@ -1335,7 +1446,10 @@ static esp_err_t queue_command(gdo_ctx_t *ctx, gdo_command_t command, uint8_t ni
     }
 
     print_buffer(ctx->status.protocol, message.packet, true);
+    trace(ctx, "queued %s, next code %" PRIu32, trace_cmd(ctx, command), ctx->status.rolling_code);
     if (xQueueSendToBack(ctx->tx_queue, &message, 0) == pdFALSE) {
+        trace(ctx, "dropped %s: send queue full", trace_cmd(ctx, command));
+        free(message.packet);
         return ESP_ERR_NO_MEM;
     }
 
@@ -1387,8 +1501,9 @@ static esp_err_t transmit_packet(gdo_ctx_t *ctx, uint8_t *packet) {
             return err;
         }
 
-        // flush the rx buffer since it will now have the data we just sent.
-        err = uart_flush_input(ctx->config.uart_num);
+        // Don't flush our echo: a packet from the opener could be right behind it. The echo is
+        // recognized by its client id.
+        ctx->echo_due_time = (uint32_t)(esp_timer_get_time() / 1000) | 1;
     } else { // secplus v1, just send the byte
         if (uart_write_bytes(ctx->config.uart_num, packet, 1) < 0) {
             return ESP_FAIL;
@@ -1439,22 +1554,204 @@ static void decode_v1_packet(gdo_ctx_t *ctx, uint8_t *packet) {
 }
 
 /**
+ * @brief Asks for a status later, and lets that one settle the beam state.
+ * @details The beam bit in a status can lag about 4 seconds behind the beam.
+*/
+static void confirm_beam_later(gdo_ctx_t *ctx, uint32_t now, uint32_t delay_ms) {
+    ctx->beam_confirm_time = (now + delay_ms - 500) | 1; // never 0
+    gdo_sched_cmd_args_t args = {
+        .cmd = (uint32_t)GDO_CMD_GET_STATUS,
+        .door_cmd = false,
+    };
+    if (schedule_command(ctx, &args, delay_ms * 1000) != ESP_OK) {
+        ESP_LOGE(ctx->tag, "Failed to schedule a beam check"); // the next status settles it instead
+    }
+}
+
+/**
+ * @brief Handles the beam bit of a status (byte1 0x40, set when clear).
+ * @details "Clear" always corrects a stale "obstructed". "Blocked" is only believed when nothing
+ * better is known: the bit also reads blocked on battery power and for a while after a power cut.
+*/
+static void handle_beam_status(gdo_ctx_t *ctx, uint8_t byte1, uint32_t now) {
+    bool clear = byte1 & 0x40;
+    bool on_battery = byte1 & 0x10;
+    bool due = ctx->beam_confirm_time && (int32_t)(now - ctx->beam_confirm_time) >= 0;
+
+    if (ctx->beam_confirm_time && !due) {
+        return; // the bit may still show the state from before the last beam event
+    }
+    ctx->beam_confirm_time = 0;
+
+    if (clear) {
+        update_obstruction_state(ctx, GDO_OBSTRUCTION_STATE_CLEAR);
+    } else if (on_battery) {
+        return;
+    } else if (ctx->status.obstruction == GDO_OBSTRUCTION_STATE_MAX) {
+        update_obstruction_state(ctx, GDO_OBSTRUCTION_STATE_OBSTRUCTED);
+        confirm_beam_later(ctx, now, 35000); // may only be the false reading after a power cut
+    } else if (due && !ctx->beam_events_have_flags) {
+        update_obstruction_state(ctx, GDO_OBSTRUCTION_STATE_OBSTRUCTED);
+    }
+}
+
+/**
+ * @brief Handles OBST_1, sent when the beam changes and again after about 4 seconds blocked.
+ * @details byte2 has 0x08 and/or 0x01 set while blocked and is 0 when clear. Some openers always
+ * send 0; for those each event flips the state.
+ * @return true if the beam is now blocked.
+*/
+static bool handle_beam_event(gdo_ctx_t *ctx, uint8_t byte2, uint32_t now) {
+    if (!ctx->config.obst_from_status) {
+        return true; // a pin reports the beam; keep treating the event as a trip
+    }
+
+    bool blocked;
+    if (byte2 & 0x09) {
+        ctx->beam_events_have_flags = true;
+        blocked = true;
+    } else if (ctx->beam_events_have_flags) {
+        blocked = false;
+    } else if (ctx->beam_blocked_hint_time && now - ctx->beam_blocked_hint_time < 1000) {
+        blocked = true;
+    } else if (ctx->last_obstruction_time && now - ctx->last_obstruction_time < 1000) {
+        blocked = ctx->status.obstruction == GDO_OBSTRUCTION_STATE_OBSTRUCTED; // a repeat
+    } else {
+        blocked = ctx->status.obstruction != GDO_OBSTRUCTION_STATE_OBSTRUCTED;
+    }
+
+    ctx->last_obstruction_time = now;
+    update_obstruction_state(ctx, blocked ? GDO_OBSTRUCTION_STATE_OBSTRUCTED : GDO_OBSTRUCTION_STATE_CLEAR);
+    confirm_beam_later(ctx, now, 5000);
+    return blocked;
+}
+
+/**
+ * @brief Handles the auto close state (0x0a1), which says "can't run" when the beam is blocked.
+ * @details 0x0d with auto close on, 0x0e with it off. Both are also sent for a power cut or a
+ * restart, so they only count together with an OBST_1.
+*/
+static void handle_beam_hint(gdo_ctx_t *ctx, uint8_t byte1, uint32_t now) {
+    if (byte1 != 0x0d && byte1 != 0x0e) {
+        return;
+    }
+    ctx->beam_blocked_hint_time = now;
+    if (!ctx->beam_events_have_flags && ctx->last_obstruction_time && now - ctx->last_obstruction_time < 1000) {
+        update_obstruction_state(ctx, GDO_OBSTRUCTION_STATE_OBSTRUCTED);
+    }
+}
+
+/**
+ * @brief Compares the answer to a poll with what we believe, before it is applied.
+ * @details Every change should have been announced, so a difference means we missed that message.
+ * A change in the same second as the poll can be counted by mistake.
+*/
+static void check_poll_answer(gdo_ctx_t *ctx, uint8_t door, uint8_t light, uint8_t lock, uint32_t now) {
+    if (!ctx->poll_time) {
+        return;
+    }
+    bool answered = now - ctx->poll_time < POLL_ANSWER_TIMEOUT_MS;
+    ctx->poll_time = 0;
+    if (!answered) {
+        ++ctx->bus_stats.polls_unanswered;
+        return;
+    }
+
+    bool door_differs = door != GDO_DOOR_STATE_UNKNOWN && ctx->status.door != GDO_DOOR_STATE_UNKNOWN &&
+                        door != ctx->status.door;
+    bool light_differs = ctx->status.light != GDO_LIGHT_STATE_MAX && light != ctx->status.light;
+    bool lock_differs = ctx->status.lock != GDO_LOCK_STATE_MAX && lock != ctx->status.lock;
+    if (door_differs || light_differs || lock_differs) {
+        ++ctx->bus_stats.missed;
+        trace(ctx, "missed a message about the%s%s%s", door_differs ? " door" : "", light_differs ? " light" : "",
+              lock_differs ? " lock" : "");
+    }
+}
+
+/**
+ * @brief Counts bytes that could not be read, apart from our own packet coming back.
+ * @param received_ms When the bytes arrived.
+*/
+static void count_unreadable(gdo_ctx_t *ctx, const uint8_t *bytes, uint16_t length, uint32_t received_ms) {
+    bool echo = ctx->echo_due_time && (int32_t)(received_ms - ctx->echo_due_time) < V2_ECHO_WINDOW_MS;
+    if (echo) {
+        ++ctx->bus_stats.echo_lost;
+        ctx->echo_due_time = 0;
+    } else {
+        ++ctx->bus_stats.garbled;
+    }
+
+    if (ctx->trace_callback) {
+        char hex[2 * 40 + 1] = "";
+        for (uint16_t i = 0; i < length && i < 40; ++i) {
+            snprintf(hex + 2 * i, 3, "%02x", bytes[i]);
+        }
+        trace(ctx, "%s unreadable, %u: %s", echo ? "our echo" : "received", length, hex);
+    }
+}
+
+/**
+ * @brief Decodes every V2 packet in the buffer, wherever it starts.
+ * @details Chunks from the UART driver don't line up with packets: a break can show up as a 0 byte,
+ * and one chunk can hold two packets.
+ * @return How many bytes were kept at the start of the buffer: the beginning of an unfinished packet.
+*/
+static uint16_t parse_v2_bytes(gdo_ctx_t *ctx, uint8_t *buffer, uint16_t length) {
+    static const uint8_t start[3] = {0x55, 0x01, 0x00};
+    uint16_t pos = 0;
+    uint16_t junk = 0;
+
+    while (pos < length) {
+        uint16_t left = length - pos;
+        if (memcmp(buffer + pos, start, left < sizeof(start) ? left : sizeof(start)) != 0) {
+            junk += buffer[pos] != 0; // a 0 is a break
+            ++pos;
+            continue;
+        }
+        if (left < 19) {
+            break;
+        }
+        uint8_t packet[19];
+        memcpy(packet, buffer + pos, sizeof(packet));
+        print_buffer(ctx->status.protocol, packet, false);
+        if (decode_packet(ctx, packet)) {
+            pos += sizeof(packet);
+        } else {
+            junk += sizeof(start);
+            pos += sizeof(start);
+        }
+    }
+
+    // One or two stray bytes are noise at the edge of a packet, not a lost one.
+    if (junk > 2) {
+        count_unreadable(ctx, buffer, length, esp_timer_get_time() / 1000);
+    }
+
+    memmove(buffer, buffer + pos, length - pos);
+    return length - pos;
+}
+
+/**
  * @brief Decodes a packet received from the GDO and updates the status.
  * @param packet The packet received from the GDO.
 */
-static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
+static bool decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
     uint32_t rolling = 0;
     uint64_t fixed = 0;
     uint32_t data = 0;
     uint32_t time_now = esp_timer_get_time() / 1000;
 
-    decode_wireline(packet, &rolling, &fixed, &data);
+    if (decode_wireline(packet, &rolling, &fixed, &data) != 0) {
+        return false;
+    }
 
     data &= ~0xf000;
 
     if ((fixed & 0xFFFFFFFF) == ctx->status.client_id) { // my commands
-        ESP_LOGE(ctx->tag, "received mine: rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
-        return;
+        ctx->echo_due_time = 0;
+        trace(ctx, "heard our own packet");
+        ESP_LOGD(ctx->tag, "received mine: rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
+        return true;
     } else {
         ESP_LOGI(ctx->tag, "received rolling=%07" PRIx32 " fixed=%010" PRIx64 " data=%08" PRIx32, rolling, fixed, data);
     }
@@ -1464,19 +1761,18 @@ static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
     uint8_t byte1 = (data >> 16) & 0xff;
     uint8_t byte2 = (data >> 24) & 0xff;
 
+    trace(ctx, "received %s (%03x) from %08" PRIx32 " data=%08" PRIx32 " code=%" PRIu32, cmd_to_string(cmd), cmd,
+          (uint32_t)fixed, data, rolling);
     ESP_LOGI(ctx->tag, "cmd=%03x (%s) byte2=%02x byte1=%02x nibble=%01x", cmd, cmd_to_string(cmd), byte2, byte1, nibble);
 
     if (cmd == GDO_CMD_STATUS) {
+        check_poll_answer(ctx, nibble, (byte2 >> 1) & 1, byte2 & 1, time_now);
         update_door_state(ctx, (gdo_door_state_t)nibble);
         update_light_state(ctx, (gdo_light_state_t)((byte2 >> 1) & 1));
         update_lock_state(ctx, (gdo_lock_state_t)(byte2 & 1));
         update_learn_state(ctx, (gdo_learn_state_t)((byte2 >> 5) & 1));
-        if (ctx->config.obst_from_status &&
-            (ctx->status.obstruction == GDO_OBSTRUCTION_STATE_MAX || ctx->obst_clear_from_status)) {
-            update_obstruction_state(ctx, (gdo_obstruction_state_t)((byte1 >> 6) & 1));
-            if (ctx->status.obstruction == GDO_OBSTRUCTION_STATE_CLEAR) {
-                ctx->obst_clear_from_status = false;
-            }
+        if (ctx->config.obst_from_status) {
+            handle_beam_status(ctx, byte1, time_now);
         }
     } else if (cmd == GDO_CMD_LIGHT) {
         handle_light_action(ctx, (gdo_light_action_t)nibble);
@@ -1496,37 +1792,22 @@ static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
     } else if (cmd == GDO_CMD_BATTERY_STATUS) {
         update_battery_state(ctx, byte1);
     } else if (cmd == GDO_CMD_OBST_1) {
-        if (ctx->status.door == GDO_DOOR_STATE_OPEN || ctx->status.door == GDO_DOOR_STATE_CLOSING) {
+        bool blocked = handle_beam_event(ctx, byte2, time_now);
+        if (blocked && (ctx->status.door == GDO_DOOR_STATE_OPEN || ctx->status.door == GDO_DOOR_STATE_CLOSING)) {
+            // The door no longer closes, so stop counting. The next status sets the real position.
+            if (esp_timer_is_active(ctx->door_position_sync_timer)) {
+                esp_timer_stop(ctx->door_position_sync_timer);
+                update_position_estimate(ctx);
+            }
             ctx->status.door = GDO_DOOR_STATE_OPEN; // if the obstruction sensor tripped the door will go back to open state.
             queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
         }
-
-        /*
-         * The obstruction sensor was triggered so we toggle the reported state here,
-         * but only handle if there has been more than 1 second since the last trigger as sometimes
-         * multiple events are sent.
-         *
-         * If this was a long duration obstruction we will wait for a status update to clear the state
-         * because many obstruction events will be sent when a long obstruction is cleared so this
-         * avoids an incorrect state being reported.
-         */
-        if (ctx->config.obst_from_status && time_now - ctx->last_obstruction_time > 1000) {
-            if (ctx->obst_clear_from_status) {
-                get_status(ctx);
-            } else {
-                update_obstruction_state(ctx, ctx->status.obstruction == GDO_OBSTRUCTION_STATE_OBSTRUCTED ? GDO_OBSTRUCTION_STATE_CLEAR : GDO_OBSTRUCTION_STATE_OBSTRUCTED);
-            }
-            ctx->last_obstruction_time = time_now;
-        }
     } else if (ctx->config.obst_from_status && cmd == GDO_CMD_PAIR_3_RESP) {
-        if (byte1 == 0x0e) {
-            ESP_LOGI(ctx->tag, "Long duration obstruction detected");
-            ctx->obst_clear_from_status = true;
-            ctx->last_obstruction_time = time_now;
-        }
+        handle_beam_hint(ctx, byte1, time_now);
     } else {
         ESP_LOGD(ctx->tag, "Unhandled command: %03x (%s)", cmd, cmd_to_string(cmd));
     }
+    return true;
 }
 
 /**
@@ -1542,7 +1823,8 @@ static void gdo_main_task(void* arg) {
     gdo_event_t event = {};
     gdo_cb_event_t cb_event = GDO_CB_EVENT_MAX;
     esp_err_t err = ESP_OK;
-    uint32_t last_tx_time = 0;
+    uint32_t last_data_time = 0;
+    uint32_t last_packet_time = 0; // last packet sent, or on V2 also received
 
     for (;;) {
         if (xQueueReceive(ctx->event_queue, (void*)&event, (TickType_t)portMAX_DELAY)) {
@@ -1572,56 +1854,23 @@ static void gdo_main_task(void* arg) {
                 }
 
                 if (ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
-                    if (!rx_pending) {
-                        // got a packet without a break first?
-                        ESP_LOGI(ctx->tag, "Unexpected data; received %u bytes, %s", rx_packet_size,
-                                 rx_packet_size >= GDO_PACKET_SIZE(ctx) ? "processing" : "ignoring");
-                        if (rx_packet_size >= GDO_PACKET_SIZE(ctx)) {
-                            // If we have a usable packet then we should process it incase we just missed the break.
-                            rx_pending++;
+                    uint32_t now = esp_timer_get_time() / 1000;
+                    if (rx_buf_index && now - last_data_time > V2_PARTIAL_TIMEOUT_MS) {
+                        if (rx_buf_index > 2) {
+                            count_unreadable(ctx, rx_buffer, rx_buf_index, last_data_time);
                         }
+                        rx_buf_index = 0;
                     }
+                    last_data_time = now;
+                    last_packet_time = now;
+                    rx_pending = 0;
 
-                    if (rx_packet_size < GDO_PACKET_SIZE(ctx)) {
-                        ESP_LOGW(ctx->tag, "Ignoring RX packet size %u, pending: %u", rx_packet_size, rx_pending);
-                        uart_read_bytes(ctx->config.uart_num, rx_buffer, rx_packet_size, 0);
-                        if (rx_pending) {
-                            --rx_pending;
-                        }
-                        break;
-                    }
-
-                    if (rx_packet_size > GDO_PACKET_SIZE(ctx)) {
-                        ESP_LOGW(ctx->tag, "Oversized packet received: %u bytes, messages pending: %u", rx_packet_size, rx_pending);
-                        // Sometimes the break is interperated as a 0 byte and added to the packet
-                        // So lets just dump the first byte(s) until we have our packet size.
-                        while (rx_packet_size > GDO_PACKET_SIZE(ctx)) {
-                            if (uart_read_bytes(ctx->config.uart_num, rx_buffer, 1, 0) < 0) {
-                                ESP_LOGI(ctx->tag, "RX buffer read error, flushing");
-                                uart_flush(ctx->config.uart_num);
-                                rx_pending = 0;
-                                break;
-                            }
-
-                            --rx_packet_size;
-                        }
-                    }
-
-                    while(rx_pending) {
-                        if (uart_read_bytes(ctx->config.uart_num, rx_buffer, GDO_PACKET_SIZE(ctx), 0) == GDO_PACKET_SIZE(ctx)) {
-                            // check for the GDO packet start (0x55 0x01 0x00)
-                            if (memcmp(rx_buffer, "\x55\x01\x00", 3) != 0) {
-                                ESP_LOGE(ctx->tag, "RX data signature error: 0x%02x%02x%02x", rx_buffer[0], rx_buffer[1], rx_buffer[2]);
-                                rx_pending--;
-                                continue;
-                            }
-
-                            print_buffer(ctx->status.protocol, rx_buffer, false);
-                            decode_packet(ctx, rx_buffer);
-                        } else {
-                            ESP_LOGE(ctx->tag, "RX buffer read error, %u pending messages.", rx_pending);
-                        }
-                        --rx_pending;
+                    // Take all there is, not just this event's share: an event can get lost when the
+                    // queue is full, but its bytes don't. Later events then find nothing, which is fine.
+                    int bytes_read;
+                    while ((bytes_read = uart_read_bytes(ctx->config.uart_num, rx_buffer + rx_buf_index,
+                                                         sizeof(rx_buffer) - rx_buf_index, 0)) > 0) {
+                        rx_buf_index = parse_v2_bytes(ctx, rx_buffer, rx_buf_index + bytes_read);
                     }
                 } else if (ctx->status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
                     ESP_LOGV(ctx->tag, "RX Secplus V1 data packet; %u bytes", rx_packet_size);
@@ -1672,22 +1921,34 @@ static void gdo_main_task(void* arg) {
                 rx_buf_index = 0;
                 break;
             case UART_BUFFER_FULL:
+                // Keep the event queue: it also holds our own events, and a packet waiting in the
+                // TX queue is only sent when its event arrives.
+                ++ctx->bus_stats.garbled;
+                trace(ctx, "receive overflow");
                 ESP_LOGE(ctx->tag, "RX buffer full, flushing.");
                 uart_flush_input(ctx->config.uart_num);
-                xQueueReset(ctx->event_queue);
                 rx_buf_index = 0;
                 break;
             case UART_FIFO_OVF:
+                // Keep the event queue: it also holds our own events, and a packet waiting in the
+                // TX queue is only sent when its event arrives.
+                ++ctx->bus_stats.garbled;
+                trace(ctx, "receive overflow");
                 ESP_LOGE(ctx->tag, "RX FIFO overflow, flushing.");
                 uart_flush_input(ctx->config.uart_num);
                 rx_buf_index = 0;
-                xQueueReset(ctx->event_queue);
                 break;
             case GDO_EVENT_TX_PENDING: {
                 uint32_t now = esp_timer_get_time() / 1000;
-                if (now - last_tx_time < ctx->tx_delay_ms) {
-                    ESP_LOGD(ctx->tag, "TX pending, waiting, %" PRIu32 "ms since last TX", now - last_tx_time);
-                    err = schedule_event(ctx, GDO_EVENT_TX_PENDING,(ctx->tx_delay_ms - (now - last_tx_time)) * 1000);
+                uint32_t gap_ms = ctx->tx_delay_ms;
+                if (ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 && gap_ms < V2_MIN_GAP_MS) {
+                    gap_ms = V2_MIN_GAP_MS;
+                }
+
+                uint32_t quiet_ms = now - last_packet_time;
+                if (quiet_ms < gap_ms) {
+                    ESP_LOGD(ctx->tag, "TX pending, waiting, %" PRIu32 "ms since last packet", quiet_ms);
+                    err = schedule_event(ctx, GDO_EVENT_TX_PENDING, (gap_ms - quiet_ms) * 1000);
                     if (err != ESP_OK) {
                         ESP_LOGE(ctx->tag, "Failed to schedule TX pending event, %s", esp_err_to_name(err));
                     }
@@ -1708,10 +1969,14 @@ static void gdo_main_task(void* arg) {
                 // A UART line idles high (mark), so the raw pin idles low when
                 // RX is inverted and high when it is not.
                 if (rx_pending || gpio_get_level(ctx->config.uart_rx_pin) == (ctx->config.invert_rx ? 1 : 0)) {
+                    trace(ctx, "bus busy (packets due %u, rx pin %d), %s", rx_pending,
+                          gpio_get_level(ctx->config.uart_rx_pin),
+                          ctx->status.synced ? "retry in 150 ms" : "dropped");
                     // If not synced yet just delete the message as the sync loop will resend it
                     if (!ctx->status.synced) {
-                        xQueueReceive(ctx->tx_queue, &tx_message, 0);
-                        free(tx_message.packet);
+                        if (xQueueReceive(ctx->tx_queue, &tx_message, 0) == pdTRUE) {
+                            free(tx_message.packet);
+                        }
                         break;
                     }
 
@@ -1721,6 +1986,12 @@ static void gdo_main_task(void* arg) {
                         ESP_LOGE(ctx->tag, "Failed to requeue command");
                     }
                     break;
+                }
+
+                if (ctx->echo_due_time) {
+                    ++ctx->bus_stats.echo_lost;
+                    ctx->echo_due_time = 0;
+                    trace(ctx, "our last packet did not come back");
                 }
 
                 err = ESP_OK;
@@ -1740,6 +2011,13 @@ static void gdo_main_task(void* arg) {
                     err = ESP_ERR_INVALID_ARG;
                 }
 
+                if (err == ESP_ERR_INVALID_ARG) {
+                    trace(ctx, "nothing left to send");
+                } else {
+                    trace(ctx, "%s %s, %" PRIu32 " ms after queueing: %s", err == ESP_OK ? "sent" : "NOT sent",
+                          trace_cmd(ctx, tx_message.cmd), now - tx_message.sent_ms, esp_err_to_name(err));
+                }
+
                 if (err != ESP_OK) {
                     ESP_LOGE(ctx->tag, "Failed to TX message: %s - %s", ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
                              cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd), esp_err_to_name(err));
@@ -1747,7 +2025,7 @@ static void gdo_main_task(void* arg) {
                 } else {
                     ESP_LOGD(ctx->tag, "Sent command: %s", ctx->status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 ?
                              cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
-                    last_tx_time = esp_timer_get_time() / 1000;
+                    last_packet_time = esp_timer_get_time() / 1000;
                 }
 
                 break;
@@ -1814,42 +2092,46 @@ static void gdo_main_task(void* arg) {
 /******************************* STATUS FUNCTIONS ************************************/
 
 static void update_door_state(gdo_ctx_t *ctx, const gdo_door_state_t door_state) {
-    if (door_state == ctx->status.door) {
+    // An obstruction sets OPEN early (see decode_packet), so a real OPEN may still have to fix the position.
+    bool open_position_stale = door_state == GDO_DOOR_STATE_OPEN && ctx->status.door_position > 0;
+    if (door_state == ctx->status.door && !open_position_stale) {
         return;
     }
 
     ESP_LOGD(ctx->tag, "Door state: %s", gdo_door_state_str[door_state]);
 
     if (!ctx->status.open_ms) {
-        if (door_state == GDO_DOOR_STATE_OPENING && ctx->status.door == GDO_DOOR_STATE_CLOSED) {
-            ctx->door_start_opening = esp_timer_get_time();
+        // Only an uninterrupted move from fully closed gives a valid measurement.
+        if (door_state == GDO_DOOR_STATE_OPENING) {
+            ctx->door_start_opening = ctx->status.door == GDO_DOOR_STATE_CLOSED ? esp_timer_get_time() : 0;
         }
         if (door_state == GDO_DOOR_STATE_OPEN && ctx->status.door == GDO_DOOR_STATE_OPENING && ctx->door_start_opening != 0) {
             ctx->status.open_ms = (uint16_t)((esp_timer_get_time() - ctx->door_start_opening) / 1000ULL);
             ESP_LOGV(ctx->tag, "Open time: %u", ctx->status.open_ms);
             queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_OPEN_DURATION_MEASUREMENT});
         }
-        if (door_state == GDO_DOOR_STATE_STOPPED) {
-            ctx->door_start_opening = -1;
-        }
     }
 
     if (!ctx->status.close_ms) {
-        if (door_state == GDO_DOOR_STATE_CLOSING && ctx->status.door == GDO_DOOR_STATE_OPEN) {
-            ctx->door_start_closing = esp_timer_get_time();
+        // Only an uninterrupted move from fully open gives a valid measurement.
+        if (door_state == GDO_DOOR_STATE_CLOSING) {
+            ctx->door_start_closing = ctx->status.door == GDO_DOOR_STATE_OPEN ? esp_timer_get_time() : 0;
         }
         if (door_state == GDO_DOOR_STATE_CLOSED && ctx->status.door == GDO_DOOR_STATE_CLOSING && ctx->door_start_closing != 0) {
             ctx->status.close_ms = (uint16_t)((esp_timer_get_time() - ctx->door_start_closing) / 1000ULL);
             ESP_LOGV(ctx->tag, "Close time: %u", ctx->status.close_ms);
             queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_CLOSE_DURATION_MEASUREMENT});
         }
-        if (door_state == GDO_DOOR_STATE_STOPPED) {
-            ctx->door_start_closing = -1;
-        }
+    }
+
+    // Count the time since the last timer tick while status.door still holds the old direction.
+    if (esp_timer_is_active(ctx->door_position_sync_timer)) {
+        esp_timer_stop(ctx->door_position_sync_timer);
+        update_position_estimate(ctx);
     }
 
     if (door_state == GDO_DOOR_STATE_OPENING || door_state == GDO_DOOR_STATE_CLOSING) {
-        if (ctx->status.door_position >= 0 && ctx->status.close_ms > 0 && ctx->status.open_ms > 0) {
+        if (ctx->status.door_position >= 0) {
             ctx->door_start_moving_ms = (uint32_t)(esp_timer_get_time() / 1000);
             if (esp_timer_start_periodic(ctx->door_position_sync_timer, 500 * 1000) != ESP_OK) {
                 ESP_LOGE(ctx->tag, "Failed to start door position sync timer");
@@ -1864,11 +2146,12 @@ static void update_door_state(gdo_ctx_t *ctx, const gdo_door_state_t door_state)
 
         ctx->status.last_move_direction = door_state;
     } else {
-        esp_timer_stop(ctx->door_position_sync_timer);
-
         if (door_state == GDO_DOOR_STATE_STOPPED) {
             if (ctx->status.door_position < 0) {
                 ESP_LOGW(ctx->tag, "Unknown door position");
+            } else {
+                // Also covers a stop without a tracked move, e.g. a missed status packet.
+                ctx->status.door_position = clamp_partial_position(ctx->status.door_position);
             }
         } else if (door_state == GDO_DOOR_STATE_OPEN) {
             ctx->status.door_position = 0;
@@ -1878,8 +2161,9 @@ static void update_door_state(gdo_ctx_t *ctx, const gdo_door_state_t door_state)
                 get_openings(ctx);
             }
         } else {
-            ESP_LOGE(ctx->tag, "Unknown door state: %d", door_state);
-            get_status(ctx);
+            // 0 means about to close with a warning. The opener announces what comes next, so
+            // don't ask again: it would answer the same until then.
+            ESP_LOGD(ctx->tag, "No door state: %d", door_state);
             return;
         }
 
