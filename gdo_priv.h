@@ -89,6 +89,7 @@ typedef enum {
     V1_CMD_TOGGLE_LIGHT_RELEASE = 0x33,
     V1_CMD_TOGGLE_LOCK_PRESS = 0x34,
     V1_CMD_TOGGLE_LOCK_RELEASE = 0x35,
+    V1_CMD_TOGGLE_MAX = 0x36,
     V1_CMD_QUERY_DOOR_STATUS_0x37 = 0x37,
     V1_CMD_QUERY_DOOR_STATUS = 0x38,
     V1_CMD_OBSTRUCTION = 0x39,
@@ -160,20 +161,26 @@ typedef struct {
     uint8_t *packet;
 } gdo_tx_message_t;
 
-typedef struct {
+/* A one-shot timer waiting to send a command or event. First member of both argument
+ * structs below. gdo_ctx keeps a list of them so that gdo_deinit() can cancel them. */
+typedef struct gdo_sched {
     struct gdo_ctx *ctx;
+    struct gdo_sched *next;
+    esp_timer_handle_t timer;
+} gdo_sched_t;
+
+typedef struct {
+    gdo_sched_t sched;
     uint32_t cmd;
     bool door_cmd;
     uint8_t nibble;
     uint8_t byte1;
     uint8_t byte2;
-    esp_timer_handle_t timer;
 } gdo_sched_cmd_args_t;
 
 typedef struct {
-    struct gdo_ctx *ctx;
+    gdo_sched_t sched;
     gdo_event_type_t event;
-    esp_timer_handle_t timer;
 } gdo_sched_evt_args_t;
 
 typedef union {
@@ -205,6 +212,10 @@ struct gdo_ctx {
     esp_timer_handle_t motion_detect_timer;
     esp_timer_handle_t door_position_sync_timer;
     esp_timer_handle_t obst_timer;
+    esp_timer_handle_t obst_verify_timer;       // only with obst_from_status
+    esp_timer_handle_t close_stop_verify_timer;
+    esp_timer_handle_t v1_status_timer;         // only while emulating a Sec+ 1.0 panel
+    gdo_sched_t *scheduled;
     gdo_obstruction_stats_t obst_stats;
     portMUX_TYPE spinlock;
     char tag[16]; // per-instance log tag, e.g. "gdolib-1" (UART port number)
@@ -215,10 +226,36 @@ struct gdo_ctx {
     gdo_bus_stats_t bus_stats;
     uint32_t echo_due_time; // when we last sent a packet whose echo hasn't come back; 0 = none
     uint32_t poll_time;     // when a status poll was queued that isn't answered yet; 0 = none
+    uint32_t last_v2_tx_time; // when our last packet had been sent; 0 = none yet
+    bool rx_damaged;          // something unreadable came in; the main task asks for a status
+    bool close_stop_verifying; // the next status tells whether a partial close obeyed STOP
+    bool close_reversing;      // it didn't, so the door was told to open
+
+    /* Heartbeat: does the opener still answer? */
+    uint32_t last_rx_time;    // last valid packet from anyone else
+    uint32_t last_status_time; // last status from the opener; 0 = none yet
+    bool heartbeat_pending;
+    uint32_t heartbeat_time;
+
+    /* Obstruction from status */
+    // Anchor for the STATUS guard: the last time obstruction state was settled.
     uint32_t last_obstruction_time;
-    uint32_t beam_blocked_hint_time; // last 0x0a1 that can mean a blocked beam
-    uint32_t beam_confirm_time;      // a status from this time on settles the beam state; 0 = none due
-    bool beam_events_have_flags;     // this opener says in OBST_1 whether the beam is blocked
+    // Anchor for the OBST_1 edge debounce. Deliberately separate from last_obstruction_time:
+    // STATUS frames arrive unrelated to beam edges, so anchoring the edge debounce to them lets
+    // a routine STATUS clear swallow a genuine break edge that happens to land within
+    // OBST_EDGE_DEBOUNCE_MS of it, inverting the toggle phase. Only real obstruction *edges*
+    // stamp this: an OBST_1 toggle, or an authoritative 0x0e/0x09 (whose trailing clear-edge
+    // OBST_1 ~471ms later must still be suppressed).
+    uint32_t last_obst_edge_time;
+    // Set once the opener has confirmed a *sustained* obstruction (PAIR_3_RESP 0x0e or a
+    // STATUS obstructed bit). While set, OBST_1 repeats are ignored and the clear is taken
+    // from PAIR_3_RESP 0x09 / the STATUS bit rather than from an OBST_1 toggle.
+    bool obst_confirmed;
+    // Armed by an authoritative PAIR_3_RESP 0x09 clear; consumed by the single trailing
+    // clear-edge OBST_1 that follows it. One-shot and time-bounded (see
+    // OBST_TRAILING_EDGE_WINDOW_MS) so it cannot swallow a later genuine obstruction.
+    bool obst_trailing_edge_pending;
+    bool obst_has_flags; // this opener says in OBST_1 which edge it is
     uint8_t v1_status_index;
 };
 typedef struct gdo_ctx gdo_ctx_t;
