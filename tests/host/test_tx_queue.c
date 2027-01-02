@@ -87,8 +87,8 @@ static void test_sent_packets_are_freed(void) {
 }
 
 /* gdo_sync_task polls the opener with v1 commands, then on silence flips g_status.protocol
- * to v2 without draining gdo_tx_queue. A v1 packet still queued at that moment is
- * transmitted by the v2 path, which writes GDO_PACKET_SIZE (19) bytes from it. */
+ * to v2 and drains gdo_tx_queue. A v1 packet sent in between is transmitted by the v2 path,
+ * which writes GDO_PACKET_SIZE (19) bytes from it. */
 static void test_v1_packet_sent_after_switch_to_v2_stays_in_bounds(void) {
     start_v1();
     int base = s_live_allocs;
@@ -184,6 +184,58 @@ static void test_non_inverted_idle_line_does_not_drop_unsynced_tx(void) {
     CHECK_EQ(transmitted_count(), 1);
 }
 
+/* A finished sync with nothing left to ask, so that only its queue reset matters. */
+static void sync_with_known_opener(void) {
+    g_status.synced = false;
+    g_status.door = GDO_DOOR_STATE_CLOSED;
+    g_status.openings = 1;
+    memset(&g_status.paired_devices, 1, sizeof(g_status.paired_devices));
+    gdo_sync_task(NULL);
+    CHECK(g_status.synced);
+}
+
+/* Starting a sync drops the pending events, so it must drop the packets they belong to. */
+static void test_sync_does_not_leave_old_packets_ahead_of_new_ones(void) {
+    start_v2();
+    int base = s_live_allocs;
+    CHECK_EQ(get_openings(), ESP_OK);
+    CHECK_EQ(get_openings(), ESP_OK);
+
+    sync_with_known_opener();
+    CHECK_EQ(tx_queue_depth(), 0);
+    CHECK_EQ(s_live_allocs - base, 0);
+
+    CHECK_EQ(get_status(), ESP_OK);
+    run();
+    CHECK_EQ(transmitted_count(), 1);
+    CHECK_EQ(tx_queue_depth(), 0);
+    CHECK_EQ(s_live_allocs - base, 0);
+}
+
+static void test_sync_recovers_from_a_full_tx_queue(void) {
+    start_v2();
+    for (int i = 0; i < TX_QUEUE_LEN; i++) {
+        CHECK_EQ(get_status(), ESP_OK);
+    }
+    CHECK_EQ(get_status(), ESP_ERR_NO_MEM);
+
+    sync_with_known_opener();
+    CHECK_EQ(get_status(), ESP_OK);
+}
+
+/* A TX_PENDING still due from a timer can find the queue drained. Before sync, a busy line
+ * frees the next packet, and there is none: the last one must not be freed twice. */
+static void test_tx_event_without_a_packet_on_a_busy_line_frees_nothing(void) {
+    start_gdo((gdo_test_opts_t){ .protocol = GDO_PROTOCOL_SEC_PLUS_V2, .synced = false });
+    int base = s_live_allocs;
+    fake_gpio_level = 1;
+    CHECK_EQ(get_status(), ESP_OK);
+    CHECK_EQ(queue_event((gdo_event_t){GDO_EVENT_TX_PENDING}), ESP_OK);
+    run();
+    CHECK_EQ(transmitted_count(), 0);
+    CHECK_EQ(s_live_allocs - base, 0);
+}
+
 RUN_TESTS(
     TEST(test_v2_queue_full_frees_packet),
     TEST(test_v1_queue_full_frees_packet),
@@ -192,5 +244,8 @@ RUN_TESTS(
     TEST(test_v1_busy_bus_stays_bounded_and_recovers),
     TEST(test_inverted_uart_waits_for_idle_line),
     TEST(test_non_inverted_uart_waits_for_idle_line),
-    TEST(test_non_inverted_idle_line_does_not_drop_unsynced_tx)
+    TEST(test_non_inverted_idle_line_does_not_drop_unsynced_tx),
+    TEST(test_sync_does_not_leave_old_packets_ahead_of_new_ones),
+    TEST(test_sync_recovers_from_a_full_tx_queue),
+    TEST(test_tx_event_without_a_packet_on_a_busy_line_frees_nothing)
 )

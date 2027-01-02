@@ -975,6 +975,19 @@ void gdo_set_toggle_only(bool toggle_only) {
 /************************************ LOCAL FUNCTIONS ************************************/
 
 /**
+ * @brief Empties the event queue and the TX queue before a sync stage.
+ * @details Each queued packet is sent by its own GDO_EVENT_TX_PENDING. Dropping only the events
+ * strands the packets: later events send those first, and a full queue refuses every new command.
+*/
+static void reset_queues(void) {
+    gdo_tx_message_t message;
+    while (xQueueReceive(gdo_tx_queue, &message, 0) == pdTRUE) {
+        free(message.packet);
+    }
+    xQueueReset(gdo_event_queue);
+}
+
+/**
  * @brief This task stated by `gdo_sync()` to sync the state of the GDO with the controller.
  * @details This task will query the GDO for the current state of the door, and device information
  * in a loop until timeout or all information is received. Once complete an event of GDO_SYNC_COMPLETE
@@ -987,7 +1000,7 @@ static void gdo_sync_task(void* arg) {
         uart_set_baudrate(g_config.uart_num, 1200);
         uart_set_parity(g_config.uart_num, UART_PARITY_EVEN);
         uart_flush(g_config.uart_num);
-        xQueueReset(gdo_event_queue);
+        reset_queues();
 
         if (g_protocol_forced && g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(V1_SMART_PANEL_SYNC_TIMEOUT_MS));
@@ -1018,7 +1031,7 @@ static void gdo_sync_task(void* arg) {
                 goto done;
             } else {
                 uart_flush(g_config.uart_num);
-                xQueueReset(gdo_event_queue);
+                reset_queues();
                 esp_timer_start_periodic(v1_status_timer, 250 * 1000);
             }
 
@@ -1044,7 +1057,7 @@ static void gdo_sync_task(void* arg) {
     uart_set_baudrate(g_config.uart_num, 9600);
     uart_set_parity(g_config.uart_num, UART_PARITY_DISABLE);
     uart_flush(g_config.uart_num);
-    xQueueReset(gdo_event_queue);
+    reset_queues();
 
     for (;;) {
         if ((esp_timer_get_time() / 1000) > timeout) {
@@ -1973,8 +1986,9 @@ static void gdo_main_task(void* arg) {
                 if (rx_pending || (!!gpio_get_level(g_config.uart_rx_pin) == g_config.invert_uart)) {
                     // If not synced yet just delete the message as the sync loop will resend it
                     if (!g_status.synced) {
-                        xQueueReceive(gdo_tx_queue, &tx_message, 0);
-                        free(tx_message.packet);
+                        if (xQueueReceive(gdo_tx_queue, &tx_message, 0) == pdTRUE) {
+                            free(tx_message.packet);
+                        }
                         break;
                     }
 
