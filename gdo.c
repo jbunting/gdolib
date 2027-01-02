@@ -1133,8 +1133,10 @@ done:
         memset(&g_status.paired_devices, GDO_PAIRED_DEVICE_COUNT_UNKNOWN, sizeof(g_status.paired_devices));
     }
 
-    queue_event((gdo_event_t){GDO_EVENT_SYNC_COMPLETE});
+    // Clear the handle first: the main task can run the callback before this task gets any
+    // further, and a gdo_sync() from there is refused while the handle is set.
     gdo_sync_task_handle = NULL;
+    queue_event((gdo_event_t){GDO_EVENT_SYNC_COMPLETE});
     vTaskDelete(NULL);
 }
 

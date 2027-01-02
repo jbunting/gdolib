@@ -165,6 +165,27 @@ static void test_failed_v2_sync_does_not_leave_state_that_detects_v1_panel(void)
     CHECK(g_status.protocol != GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL);
 }
 
+/* The main task can preempt the sync task as soon as SYNC_COMPLETE is queued, so retry from
+ * that point, as a callback that sees synced == false does. */
+static esp_err_t s_retry_result = ESP_FAIL;
+
+static void retry_on_sync_complete(QueueHandle_t q, const void *item) {
+    if (q == gdo_event_queue && ((const gdo_event_t *)item)->gdo_event == GDO_EVENT_SYNC_COMPLETE) {
+        s_retry_result = gdo_sync();
+    }
+}
+
+static void test_failed_sync_can_be_retried_from_its_callback(void) {
+    start_gdo((gdo_test_opts_t){ .protocol = GDO_PROTOCOL_SEC_PLUS_V2, .synced = false });
+    fake_on_queue_send = retry_on_sync_complete;
+
+    gdo_sync_task(NULL); // nobody answers
+    CHECK(!g_status.synced);
+    CHECK_EQ(s_retry_result, ESP_OK);
+    // The handle now belongs to the retry.
+    CHECK_EQ(gdo_sync(), ESP_ERR_NOT_FINISHED);
+}
+
 static void test_persisted_rolling_code_and_client_id_are_used(void) {
     // Hosts restore these from storage before start; the opener rejects stale codes.
     CHECK_EQ(gdo_set_client_id(0x1234), ESP_OK);
@@ -409,6 +430,7 @@ RUN_TESTS(
     TEST(test_set_protocol),
     TEST(test_forced_smart_panel_sync_times_out_without_transmitting),
     TEST(test_failed_v2_sync_does_not_leave_state_that_detects_v1_panel),
+    TEST(test_failed_sync_can_be_retried_from_its_callback),
     TEST(test_persisted_rolling_code_and_client_id_are_used),
     TEST(test_duration_and_interval_validation),
     TEST(test_open_and_close_durations_are_measured),
