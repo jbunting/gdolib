@@ -207,7 +207,9 @@ struct gdo_ctx {
     int64_t door_start_opening;
     int64_t door_start_closing;
     uint32_t last_obstruction_time;
-    bool obst_clear_from_status;
+    uint32_t beam_blocked_hint_time; // last 0x0a1 that can mean a blocked beam
+    uint32_t beam_confirm_time;      // a status from this time on settles the beam state; 0 = none due
+    bool beam_events_have_flags;     // this opener says in OBST_1 whether the beam is blocked
     uint8_t v1_status_index;
 };
 typedef struct gdo_ctx gdo_ctx_t;

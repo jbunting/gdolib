@@ -1529,6 +1529,94 @@ static void decode_v1_packet(gdo_ctx_t *ctx, uint8_t *packet) {
 }
 
 /**
+ * @brief Asks for a status later, and lets that one settle the beam state.
+ * @details The beam bit in a status can lag about 4 seconds behind the beam.
+*/
+static void confirm_beam_later(gdo_ctx_t *ctx, uint32_t now, uint32_t delay_ms) {
+    ctx->beam_confirm_time = (now + delay_ms - 500) | 1; // never 0
+    gdo_sched_cmd_args_t args = {
+        .cmd = (uint32_t)GDO_CMD_GET_STATUS,
+        .door_cmd = false,
+    };
+    if (schedule_command(ctx, &args, delay_ms * 1000) != ESP_OK) {
+        ESP_LOGE(ctx->tag, "Failed to schedule a beam check"); // the next status settles it instead
+    }
+}
+
+/**
+ * @brief Handles the beam bit of a status (byte1 0x40, set when clear).
+ * @details "Clear" always corrects a stale "obstructed". "Blocked" is only believed when nothing
+ * better is known: the bit also reads blocked on battery power and for a while after a power cut.
+*/
+static void handle_beam_status(gdo_ctx_t *ctx, uint8_t byte1, uint32_t now) {
+    bool clear = byte1 & 0x40;
+    bool on_battery = byte1 & 0x10;
+    bool due = ctx->beam_confirm_time && (int32_t)(now - ctx->beam_confirm_time) >= 0;
+
+    if (ctx->beam_confirm_time && !due) {
+        return; // the bit may still show the state from before the last beam event
+    }
+    ctx->beam_confirm_time = 0;
+
+    if (clear) {
+        update_obstruction_state(ctx, GDO_OBSTRUCTION_STATE_CLEAR);
+    } else if (on_battery) {
+        return;
+    } else if (ctx->status.obstruction == GDO_OBSTRUCTION_STATE_MAX) {
+        update_obstruction_state(ctx, GDO_OBSTRUCTION_STATE_OBSTRUCTED);
+        confirm_beam_later(ctx, now, 35000); // may only be the false reading after a power cut
+    } else if (due && !ctx->beam_events_have_flags) {
+        update_obstruction_state(ctx, GDO_OBSTRUCTION_STATE_OBSTRUCTED);
+    }
+}
+
+/**
+ * @brief Handles OBST_1, sent when the beam changes and again after about 4 seconds blocked.
+ * @details byte2 has 0x08 and/or 0x01 set while blocked and is 0 when clear. Some openers always
+ * send 0; for those each event flips the state.
+ * @return true if the beam is now blocked.
+*/
+static bool handle_beam_event(gdo_ctx_t *ctx, uint8_t byte2, uint32_t now) {
+    if (!ctx->config.obst_from_status) {
+        return true; // a pin reports the beam; keep treating the event as a trip
+    }
+
+    bool blocked;
+    if (byte2 & 0x09) {
+        ctx->beam_events_have_flags = true;
+        blocked = true;
+    } else if (ctx->beam_events_have_flags) {
+        blocked = false;
+    } else if (ctx->beam_blocked_hint_time && now - ctx->beam_blocked_hint_time < 1000) {
+        blocked = true;
+    } else if (ctx->last_obstruction_time && now - ctx->last_obstruction_time < 1000) {
+        blocked = ctx->status.obstruction == GDO_OBSTRUCTION_STATE_OBSTRUCTED; // a repeat
+    } else {
+        blocked = ctx->status.obstruction != GDO_OBSTRUCTION_STATE_OBSTRUCTED;
+    }
+
+    ctx->last_obstruction_time = now;
+    update_obstruction_state(ctx, blocked ? GDO_OBSTRUCTION_STATE_OBSTRUCTED : GDO_OBSTRUCTION_STATE_CLEAR);
+    confirm_beam_later(ctx, now, 5000);
+    return blocked;
+}
+
+/**
+ * @brief Handles the auto close state (0x0a1), which says "can't run" when the beam is blocked.
+ * @details 0x0d with auto close on, 0x0e with it off. Both are also sent for a power cut or a
+ * restart, so they only count together with an OBST_1.
+*/
+static void handle_beam_hint(gdo_ctx_t *ctx, uint8_t byte1, uint32_t now) {
+    if (byte1 != 0x0d && byte1 != 0x0e) {
+        return;
+    }
+    ctx->beam_blocked_hint_time = now;
+    if (!ctx->beam_events_have_flags && ctx->last_obstruction_time && now - ctx->last_obstruction_time < 1000) {
+        update_obstruction_state(ctx, GDO_OBSTRUCTION_STATE_OBSTRUCTED);
+    }
+}
+
+/**
  * @brief Decodes a packet received from the GDO and updates the status.
  * @param packet The packet received from the GDO.
 */
@@ -1563,12 +1651,8 @@ static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
         update_light_state(ctx, (gdo_light_state_t)((byte2 >> 1) & 1));
         update_lock_state(ctx, (gdo_lock_state_t)(byte2 & 1));
         update_learn_state(ctx, (gdo_learn_state_t)((byte2 >> 5) & 1));
-        if (ctx->config.obst_from_status &&
-            (ctx->status.obstruction == GDO_OBSTRUCTION_STATE_MAX || ctx->obst_clear_from_status)) {
-            update_obstruction_state(ctx, (gdo_obstruction_state_t)((byte1 >> 6) & 1));
-            if (ctx->status.obstruction == GDO_OBSTRUCTION_STATE_CLEAR) {
-                ctx->obst_clear_from_status = false;
-            }
+        if (ctx->config.obst_from_status) {
+            handle_beam_status(ctx, byte1, time_now);
         }
     } else if (cmd == GDO_CMD_LIGHT) {
         handle_light_action(ctx, (gdo_light_action_t)nibble);
@@ -1588,7 +1672,8 @@ static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
     } else if (cmd == GDO_CMD_BATTERY_STATUS) {
         update_battery_state(ctx, byte1);
     } else if (cmd == GDO_CMD_OBST_1) {
-        if (ctx->status.door == GDO_DOOR_STATE_OPEN || ctx->status.door == GDO_DOOR_STATE_CLOSING) {
+        bool blocked = handle_beam_event(ctx, byte2, time_now);
+        if (blocked && (ctx->status.door == GDO_DOOR_STATE_OPEN || ctx->status.door == GDO_DOOR_STATE_CLOSING)) {
             // The door no longer closes, so stop counting. The next status sets the real position.
             if (esp_timer_is_active(ctx->door_position_sync_timer)) {
                 esp_timer_stop(ctx->door_position_sync_timer);
@@ -1597,30 +1682,8 @@ static void decode_packet(gdo_ctx_t *ctx, uint8_t *packet) {
             ctx->status.door = GDO_DOOR_STATE_OPEN; // if the obstruction sensor tripped the door will go back to open state.
             queue_event(ctx, (gdo_event_t){GDO_EVENT_DOOR_POSITION_UPDATE});
         }
-
-        /*
-         * The obstruction sensor was triggered so we toggle the reported state here,
-         * but only handle if there has been more than 1 second since the last trigger as sometimes
-         * multiple events are sent.
-         *
-         * If this was a long duration obstruction we will wait for a status update to clear the state
-         * because many obstruction events will be sent when a long obstruction is cleared so this
-         * avoids an incorrect state being reported.
-         */
-        if (ctx->config.obst_from_status && time_now - ctx->last_obstruction_time > 1000) {
-            if (ctx->obst_clear_from_status) {
-                get_status(ctx);
-            } else {
-                update_obstruction_state(ctx, ctx->status.obstruction == GDO_OBSTRUCTION_STATE_OBSTRUCTED ? GDO_OBSTRUCTION_STATE_CLEAR : GDO_OBSTRUCTION_STATE_OBSTRUCTED);
-            }
-            ctx->last_obstruction_time = time_now;
-        }
     } else if (ctx->config.obst_from_status && cmd == GDO_CMD_PAIR_3_RESP) {
-        if (byte1 == 0x0e) {
-            ESP_LOGI(ctx->tag, "Long duration obstruction detected");
-            ctx->obst_clear_from_status = true;
-            ctx->last_obstruction_time = time_now;
-        }
+        handle_beam_hint(ctx, byte1, time_now);
     } else {
         ESP_LOGD(ctx->tag, "Unhandled command: %03x (%s)", cmd, cmd_to_string(cmd));
     }

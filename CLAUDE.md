@@ -62,7 +62,7 @@ Packet sizing is protocol-dependent: `GDO_PACKET_SIZE(ctx)` ([gdo_priv.h](gdo_pr
 
 Configured via `gdo_config_t.obst_from_status`:
 - `false` (default): a GPIO ISR on `obst_in_pin` counts pulses; `obst_timer` periodically classifies pulse density as obstructed/clear.
-- `true`: derive obstruction from the OBST_1/OBST_2 bits in incoming v2 status frames. This is faster but only works on Sec+ v2.
+- `true`: derive obstruction from the opener's own messages; Sec+ v2 only. `OBST_1` events set the state, and the beam bit in a later status confirms it (`handle_beam_event()` / `handle_beam_status()`). The bit lags about 4 s and can falsely read blocked on battery or after a power cut.
 
 ### Door position model
 
