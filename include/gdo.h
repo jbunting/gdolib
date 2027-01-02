@@ -226,6 +226,33 @@ esp_err_t gdo_get_status(gdo_handle_t handle, gdo_status_t *status);
 esp_err_t gdo_sync(gdo_handle_t handle);
 
 /**
+ * @brief Counters for bus messages that were lost. Security+ 2.0 only.
+*/
+typedef struct {
+    uint32_t missed;          /**< Polls that found a state nobody had announced */
+    uint32_t garbled;         /**< Received packets, or pieces of one, that could not be read */
+    uint32_t echo_lost;       /**< Packets of ours that did not come back intact; usually a collision */
+    uint32_t polls_unanswered; /**< Polls the opener did not answer */
+} gdo_bus_stats_t;
+
+/**
+ * @brief Reads the counters of lost bus messages.
+ * @param handle The GDO instance handle.
+ * @param stats a pointer to the structure to be filled.
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG if an argument is NULL.
+*/
+esp_err_t gdo_get_bus_stats(gdo_handle_t handle, gdo_bus_stats_t *stats);
+
+/**
+ * @brief Asks the opener for its status, to catch a change whose announcement was missed.
+ * @details Openers announce changes themselves, so this is a safety net; every few minutes is enough.
+ * @param handle The GDO instance handle.
+ * @return ESP_OK if the request was queued, ESP_ERR_INVALID_STATE if not synced, not on Security+ 2.0,
+ * the door is moving or another command is waiting. Try again later.
+*/
+esp_err_t gdo_poll_status(gdo_handle_t handle);
+
+/**
  * @brief Opens the door.
  * @param handle The GDO instance handle.
  * @return ESP_OK on success, other non-zero errors.

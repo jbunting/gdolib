@@ -35,6 +35,10 @@ extern "C" {
 // A whole V2 packet, break included, takes about 23ms at 9600 baud. A break
 // older than this no longer has a packet on the way.
 #define RX_PENDING_TIMEOUT_MS 60
+// Bytes of one V2 packet follow each other directly, so a longer pause ends it.
+#define V2_PARTIAL_TIMEOUT_MS 30
+// A status this long after a poll is no longer its answer.
+#define POLL_ANSWER_TIMEOUT_MS 3000
 // Quiet time to leave on a V2 bus after any packet, ours or not, before sending.
 // Openers can miss packets that come closer together, and nothing resends them.
 #define V2_MIN_GAP_MS 150
@@ -206,6 +210,9 @@ struct gdo_ctx {
     /* State that previously lived in function-static variables; per-instance. */
     int64_t door_start_opening;
     int64_t door_start_closing;
+    gdo_bus_stats_t bus_stats;
+    uint32_t echo_due_time; // when we last sent a packet whose echo hasn't come back; 0 = none
+    uint32_t poll_time;     // when a status poll was queued that isn't answered yet; 0 = none
     uint32_t last_obstruction_time;
     uint32_t beam_blocked_hint_time; // last 0x0a1 that can mean a blocked beam
     uint32_t beam_confirm_time;      // a status from this time on settles the beam state; 0 = none due
