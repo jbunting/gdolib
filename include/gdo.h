@@ -94,7 +94,8 @@ typedef enum {
 } gdo_paired_device_type_t;
 
 typedef enum {
-    GDO_PROTOCOL_SEC_PLUS_V1 = 1,
+    GDO_PROTOCOL_UNKNOWN = 0,
+    GDO_PROTOCOL_SEC_PLUS_V1,
     GDO_PROTOCOL_SEC_PLUS_V2,
     GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL,
     GDO_PROTOCOL_MAX,
@@ -196,6 +197,7 @@ esp_err_t gdo_init(const gdo_config_t *config, gdo_handle_t *handle);
 
 /**
  * @brief Stops and deletes the GDO driver instance and frees its resources.
+ * The TX pin is left driven at the UART idle level so that the opener doesn't see a button press.
  * @param handle The GDO instance handle.
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the driver is not initialized.
 */
@@ -246,8 +248,10 @@ esp_err_t gdo_get_bus_stats(gdo_handle_t handle, gdo_bus_stats_t *stats);
 /**
  * @brief Asks the opener for its status, to catch a change whose announcement was missed.
  * @details Openers announce changes themselves, so this is a safety net; every few minutes is enough.
+ * Nothing is sent when a status arrived within the last 10 seconds, for example the answer to the
+ * driver's own check of an opener that has been silent for 5 minutes.
  * @param handle The GDO instance handle.
- * @return ESP_OK if the request was queued, ESP_ERR_INVALID_STATE if not synced, not on Security+ 2.0,
+ * @return ESP_OK if the request was queued or not needed, ESP_ERR_INVALID_STATE if not synced, not on Security+ 2.0,
  * the door is moving or another command is waiting. Try again later.
 */
 esp_err_t gdo_poll_status(gdo_handle_t handle);
